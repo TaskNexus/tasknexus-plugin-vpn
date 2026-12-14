@@ -1,0 +1,28 @@
+{
+  "id": "vpn",
+  "name": "VPN 出口",
+  "version": "0.1.0",
+  "description": "统一管理 mihomo VPN 出口网关的订阅、节点切换与健康状态，供 AI Runner 与平台服务按需使用。",
+  "author": "TaskNexus",
+  "icon": "_assets/icon.svg",
+  "category": "devops",
+  "tags": [
+    "vpn",
+    "egress",
+    "network"
+  ],
+  "min_platform_version": "1.0.0",
+  "sdk_version": "^2.7.0",
+  "backend": {
+    "entry": "tasknexus_vpn.plugin:VpnPlugin",
+    "app_label": "tasknexus_vpn",
+    "python_path": "backend",
+    "requirements": "backend/requirements.txt"
+  },
+  "frontend": {
+    "entry": "frontend/dist/index.js",
+    "styles": [
+      "frontend/dist/style.css"
+    ]
+  }
+}

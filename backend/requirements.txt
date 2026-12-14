@@ -1,0 +1,1 @@
+# 仅依赖宿主已安装的 httpx、PyYAML、django-redis

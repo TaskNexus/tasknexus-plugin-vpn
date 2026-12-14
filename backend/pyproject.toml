@@ -1,0 +1,14 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tasknexus-plugin-vpn"
+version = "0.1.0"
+description = "TaskNexus VPN egress plugin managing mihomo subscriptions, node selection and health status"
+requires-python = ">=3.11"
+dependencies = []
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["tasknexus_vpn*"]
