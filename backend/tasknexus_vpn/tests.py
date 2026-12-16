@@ -339,6 +339,48 @@ class VpnConfigAndServiceTests(TestCase):
         self.assertIn("darwin-arm64", catalog[0]["urls_by_platform"])
         self.assertIn("windows-x64", catalog[0]["urls_by_platform"])
 
+    def test_set_module_version_preserves_secrets_and_syncs_enabled_agents(self):
+        handler = VpnGlobalConfigHandler()
+        normalized, stored_secrets = handler.validate_and_split(
+            {
+                "mihomo_version": "1.19.0",
+                "subscriptions": [{"name": "airport", "url": "https://sub.example.com/a", "refresh_hours": 12}],
+                "manual_proxies": MANUAL_NODES_YAML,
+                "direct_domains": ["npmmirror.com"],
+            },
+            {},
+            {},
+        )
+        PluginGlobalConfig.objects.create(plugin_id=PLUGIN_ID, config=normalized, secrets=stored_secrets)
+        update_agent_config(10, enabled=True, selected_node="jp-01")
+        update_agent_config(11, enabled=False, selected_node="hk-01")
+        before_secrets = dict(PluginGlobalConfig.objects.get(plugin_id=PLUGIN_ID).secrets)
+
+        fake_modules = MagicMock()
+        fake_modules.trigger_sync.return_value = True
+        with patch("tasknexus_vpn.services.get_modules_service", return_value=fake_modules):
+            saved = vpn_module_provider.set_module_version(MIHOMO_MODULE_ID, "1.19.2")
+            self.assertEqual(saved, "1.19.2")
+            record = PluginGlobalConfig.objects.get(plugin_id=PLUGIN_ID)
+            self.assertEqual(record.config["mihomo_version"], "1.19.2")
+            self.assertEqual(record.config["direct_domains"], ["npmmirror.com"])
+            self.assertTrue(record.config["agents"]["10"]["enabled"])
+            self.assertEqual(record.secrets, before_secrets)
+            fake_modules.trigger_sync.assert_called_once_with(10)
+
+            fake_modules.trigger_sync.reset_mock()
+            cleared = vpn_module_provider.set_module_version(MIHOMO_MODULE_ID, "")
+            self.assertEqual(cleared, "")
+            record.refresh_from_db()
+            self.assertEqual(record.config["mihomo_version"], "")
+            self.assertEqual(record.secrets, before_secrets)
+            fake_modules.trigger_sync.assert_called_once_with(10)
+
+            with self.assertRaises(ValueError):
+                vpn_module_provider.set_module_version("vpn.other", "1.0.0")
+            with self.assertRaises(ValueError):
+                vpn_module_provider.set_module_version(MIHOMO_MODULE_ID, "bad version!")
+
     def test_proxy_env_respects_enabled_inject_for_tasks_and_no_proxy(self):
         handler = VpnGlobalConfigHandler()
         normalized, stored_secrets = handler.validate_and_split(

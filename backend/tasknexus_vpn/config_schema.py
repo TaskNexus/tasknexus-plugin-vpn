@@ -475,6 +475,26 @@ def update_agent_config(
         return current_config, updated_entry
 
 
+def update_mihomo_version(version: str) -> dict[str, Any]:
+    from plugin_system.models import PluginGlobalConfig
+
+    cleaned_version = _validate_mihomo_version(version)
+    with transaction.atomic():
+        record = PluginGlobalConfig.objects.select_for_update().filter(plugin_id=PLUGIN_ID).first()
+        if record is None:
+            record, _ = PluginGlobalConfig.objects.get_or_create(
+                plugin_id=PLUGIN_ID,
+                defaults={"config": default_config(), "secrets": {}},
+            )
+            record = PluginGlobalConfig.objects.select_for_update().get(pk=record.pk)
+
+        current_config = extract_config(record.config)
+        current_config["mihomo_version"] = cleaned_version
+        record.config = current_config
+        record.save(update_fields=["config", "updated_at"])
+        return current_config
+
+
 class VpnGlobalConfigHandler(PluginGlobalConfigHandler):
     plugin_id = PLUGIN_ID
 

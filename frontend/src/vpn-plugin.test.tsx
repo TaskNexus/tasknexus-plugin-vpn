@@ -2,6 +2,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import i18next from 'i18next'
 import { I18nextProvider, initReactI18next } from 'react-i18next'
+import { MemoryRouter } from 'react-router'
 import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { http, pluginsApi } from '@tasknexus/plugin-sdk'
 import {
@@ -11,6 +12,7 @@ import {
   serializeVpnConfig,
   validateVpnConfig,
 } from '@/features/settings/config'
+import { VpnAgentDetailPanel } from '@/features/settings/vpn-agent-detail-panel'
 import { VpnSettingsSection } from '@/features/settings/vpn-section'
 import { vpnSettingsLocale } from '@/locales'
 
@@ -177,6 +179,102 @@ describe('VpnSettingsSection', () => {
 
     await waitFor(() => {
       expect(http.patch).toHaveBeenCalledWith('/api/vpn/agents/1/', { inject_for_tasks: true })
+    })
+  })
+
+  it('renders only target agent in VpnAgentDetailPanel and updates via patch', async () => {
+    const agentsResponse = {
+      mihomo_version: '1.19.0',
+      agents: [
+        {
+          id: 1,
+          name: 'agent-alpha',
+          status: 'ONLINE',
+          online: true,
+          os: 'linux',
+          arch: 'x64',
+          enabled: true,
+          selected_node: 'hk-01',
+          inject_for_tasks: false,
+          proxy_port: 24001,
+          controller_port: 24002,
+          healthy: true,
+          state: 'running',
+          module_version: '1.19.0',
+          node: 'hk-01',
+          delay_ms: 32,
+          error: '',
+          delays: { 'hk-01': 32 },
+        },
+        {
+          id: 2,
+          name: 'agent-beta',
+          status: 'ONLINE',
+          online: true,
+          os: 'darwin',
+          arch: 'arm64',
+          enabled: false,
+          selected_node: '',
+          inject_for_tasks: false,
+          proxy_port: null,
+          controller_port: null,
+          healthy: false,
+          state: 'stopped',
+          module_version: '',
+          node: '',
+          delay_ms: null,
+          error: '',
+          delays: {},
+        },
+      ],
+      duplicate_node_warnings: [],
+    }
+
+    vi.mocked(http.get).mockImplementation(async (url: string) => {
+      if (url === '/api/vpn/agents/') return { data: agentsResponse } as any
+      if (url === '/api/vpn/nodes/') {
+        return { data: { nodes: [{ name: 'hk-01', type: 'trojan', source: 'manual', delay_ms: null }] } } as any
+      }
+      throw new Error(`未预期的请求地址：${url}`)
+    })
+    vi.mocked(http.patch).mockResolvedValue({
+      data: { ...agentsResponse.agents[0], enabled: false, synced: true },
+    } as any)
+
+    const onDirtyChange = vi.fn()
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    render(
+      <MemoryRouter>
+        <QueryClientProvider client={queryClient}>
+          <I18nextProvider i18n={i18n}>
+            <VpnAgentDetailPanel
+              agent={{
+                id: 1,
+                name: 'agent-alpha',
+                status: 'ONLINE',
+                platform: 'linux',
+                arch: 'x64',
+                features: ['vpn'],
+                is_enrolled: true,
+                is_revoked: false,
+              }}
+              onDirtyChange={onDirtyChange}
+            />
+          </I18nextProvider>
+        </QueryClientProvider>
+      </MemoryRouter>,
+    )
+
+    await waitFor(() => {
+      expect(screen.getByText('agent-alpha')).toBeTruthy()
+    })
+    expect(screen.queryByText('agent-beta')).toBeNull()
+    expect(screen.getByText('全局 VPN 设置')).toBeTruthy()
+    expect(onDirtyChange).toHaveBeenCalledWith(false)
+
+    fireEvent.click(screen.getByLabelText('启用 VPN'))
+    await waitFor(() => {
+      expect(http.patch).toHaveBeenCalledWith('/api/vpn/agents/1/', { enabled: false })
     })
   })
 })

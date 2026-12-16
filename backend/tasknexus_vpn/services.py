@@ -13,7 +13,9 @@ from .config_schema import (
     load_config_and_secrets,
     load_config_only,
     load_global_bundle,
+    update_mihomo_version,
 )
+from .errors import VpnConfigError
 from .render import PROXY_GROUP_NAME, render_for_agent
 
 MIHOMO_MODULE_ID = "vpn.mihomo"
@@ -262,6 +264,16 @@ class VpnModuleProvider:
                 "default_version": config["mihomo_version"],
             }
         ]
+
+    def set_module_version(self, module_id: str, version: str) -> str:
+        if module_id != MIHOMO_MODULE_ID:
+            raise ValueError(f"不支持更新模块：{module_id}")
+        try:
+            updated_config = update_mihomo_version(version)
+        except VpnConfigError as error:
+            raise ValueError(str(error)) from error
+        sync_enabled_agents(updated_config)
+        return updated_config["mihomo_version"]
 
 
 egress_service = EgressService()

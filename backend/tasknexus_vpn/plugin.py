@@ -10,7 +10,7 @@ PLUGIN_ID = "vpn"
 class VpnPlugin(TaskNexusPlugin):
     plugin_id = PLUGIN_ID
     name = "VPN 出口"
-    version = "0.2.0"
+    version = "0.3.0"
     description = "为 TaskNexus Agent 提供本机 VPN 出口"
 
     def get_django_apps(self) -> list[str]:

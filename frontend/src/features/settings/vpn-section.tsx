@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import {
   Alert,
@@ -93,76 +93,12 @@ function buildNodeOptions(
   return options
 }
 
-export function VpnSettingsSection({ onDirtyChange }: PluginGeneralSettingsSectionProps) {
+export function useVpnAgentMutations() {
   const { t } = useTranslation('vpnSettings')
   const queryClient = useQueryClient()
-
-  const configQuery = useQuery({
-    queryKey: pluginKeys.globalConfig(PLUGIN_ID),
-    queryFn: () => pluginsApi.getGlobalConfig(PLUGIN_ID),
-  })
-  const agentsQuery = useQuery({
-    queryKey: vpnKeys.agents(),
-    queryFn: vpnApi.agents,
-    refetchInterval: 15_000,
-  })
-  const nodesQuery = useQuery({
-    queryKey: vpnKeys.nodes(),
-    queryFn: vpnApi.nodes,
-  })
-
-  const [form, setForm] = useState<VpnGlobalConfigDraft>(() => normalizeVpnConfig({}))
-  const [baseline, setBaseline] = useState<VpnGlobalConfigDraft>(() => normalizeVpnConfig({}))
-  const [initialized, setInitialized] = useState(false)
-  const [directDomainsText, setDirectDomainsText] = useState('')
   const [updatingAgentIds, setUpdatingAgentIds] = useState<number[]>([])
   const [testingAgentIds, setTestingAgentIds] = useState<number[]>([])
   const [syncingAgentIds, setSyncingAgentIds] = useState<number[]>([])
-
-  const loadForm = (raw: unknown) => {
-    const next = normalizeVpnConfig(raw)
-    setForm(next)
-    setBaseline(next)
-    setDirectDomainsText(next.direct_domains.join('\n'))
-  }
-
-  useEffect(() => {
-    if (!configQuery.data || initialized) return
-    loadForm(configQuery.data.config)
-    setInitialized(true)
-  }, [configQuery.data, initialized])
-
-  const dirty = initialized && JSON.stringify(form) !== JSON.stringify(baseline)
-
-  useEffect(() => {
-    onDirtyChange(dirty)
-    return () => onDirtyChange(false)
-  }, [dirty, onDirtyChange])
-
-  const saveMutation = useMutation({
-    mutationFn: () => pluginsApi.updateGlobalConfig(PLUGIN_ID, serializeVpnConfig(form)),
-    onSuccess: (response) => {
-      queryClient.setQueryData(pluginKeys.globalConfig(PLUGIN_ID), response)
-      loadForm(response.config)
-      void queryClient.invalidateQueries({ queryKey: vpnKeys.all })
-      toast.success(t('saved'))
-    },
-    onError: (error) => toast.error(errorMessage(error, t('saveFailed'))),
-  })
-
-  const refreshMutation = useMutation({
-    mutationFn: vpnApi.refreshSubscriptions,
-    onSuccess: (response) => {
-      void queryClient.invalidateQueries({ queryKey: vpnKeys.all })
-      toast.success(
-        t('agents.refreshSuccess', {
-          count: response.node_count,
-          synced: response.synced_agent_ids.length,
-        }),
-      )
-    },
-    onError: (error) => toast.error(errorMessage(error, t('agents.refreshFailed'))),
-  })
 
   const updateAgentMutation = useMutation({
     mutationFn: ({ agentId, payload }: { agentId: number; payload: VpnAgentUpdatePayload }) =>
@@ -229,6 +165,243 @@ export function VpnSettingsSection({ onDirtyChange }: PluginGeneralSettingsSecti
     onSettled: (_data, _error, agentId) => {
       setSyncingAgentIds((current) => removePendingId(current, agentId))
     },
+  })
+
+  return {
+    updatingAgentIds,
+    testingAgentIds,
+    syncingAgentIds,
+    updateAgent: (agentId: number, payload: VpnAgentUpdatePayload) =>
+      updateAgentMutation.mutate({ agentId, payload }),
+    testDelays: (agentId: number) => testDelaysMutation.mutate(agentId),
+    syncAgent: (agentId: number) => syncAgentMutation.mutate(agentId),
+  }
+}
+
+export function VpnAgentCard({
+  agent,
+  nodes,
+  isDuplicate,
+  isUpdating,
+  isTesting,
+  isSyncing,
+  onUpdate,
+  onTestDelays,
+  onSync,
+}: {
+  agent: VpnAgentStatus
+  nodes: VpnNodeItem[]
+  isDuplicate: boolean
+  isUpdating: boolean
+  isTesting: boolean
+  isSyncing: boolean
+  onUpdate: (agentId: number, payload: VpnAgentUpdatePayload) => void
+  onTestDelays: (agentId: number) => void
+  onSync: (agentId: number) => void
+}) {
+  const { t } = useTranslation('vpnSettings')
+  const healthBadge = resolveHealthBadge(agent)
+  const nodeOptions = buildNodeOptions(nodes, agent, t('nodes.timeout'), t('agents.nodeMissing'))
+  const platformText = [agent.os, agent.arch].filter(Boolean).join('/')
+
+  return (
+    <div className="flex flex-col gap-3 rounded-lg border-[0.5px] border-divider-regular bg-background-section p-4">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="text-text-primary system-sm-semibold">{agent.name}</span>
+          <span className="tabular-nums text-text-tertiary system-xs-regular">
+            {`#${agent.id}${platformText ? ` · ${platformText}` : ''}`}
+          </span>
+          <Badge tone={agent.online ? 'green' : 'gray'} size="small">
+            {agent.online ? t('agents.online') : t('agents.offline')}
+          </Badge>
+          <Badge tone={healthBadge.tone} size="small">
+            {t(healthBadge.key)}
+          </Badge>
+          {isDuplicate && (
+            <Badge tone="orange" size="small">
+              {t('agents.duplicateBadge')}
+            </Badge>
+          )}
+        </div>
+        <Switch
+          checked={agent.enabled}
+          disabled={isUpdating}
+          label={t('agents.enabled')}
+          onChange={(enabled) => onUpdate(agent.id, { enabled })}
+        />
+      </div>
+
+      <div className="grid grid-cols-1 gap-3 lg:grid-cols-[minmax(220px,1.5fr)_2fr_auto]">
+        <Field label={t('agents.selectedNode')}>
+          <SearchableSelect
+            size="small"
+            clearable
+            disabled={isUpdating}
+            options={nodeOptions}
+            value={agent.selected_node || null}
+            placeholder={t('agents.selectedNodePlaceholder')}
+            searchPlaceholder={t('agents.searchNodePlaceholder')}
+            emptyText={t('nodes.empty')}
+            onChange={(value) => onUpdate(agent.id, { selected_node: value ?? '' })}
+          />
+        </Field>
+
+        <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+          <div className="flex flex-col gap-0.5 rounded-md bg-background-default px-2.5 py-2">
+            <span className="text-text-tertiary system-2xs-regular">{t('agents.currentNode')}</span>
+            <span className="truncate text-text-primary system-xs-medium" title={agent.node || '-'}>
+              {agent.node || '-'}
+            </span>
+          </div>
+          <div className="flex flex-col gap-0.5 rounded-md bg-background-default px-2.5 py-2">
+            <span className="text-text-tertiary system-2xs-regular">{t('agents.delay')}</span>
+            <span className="tabular-nums text-text-primary system-xs-medium">
+              {typeof agent.delay_ms === 'number' ? `${agent.delay_ms} ms` : '-'}
+            </span>
+          </div>
+          <div className="flex flex-col gap-0.5 rounded-md bg-background-default px-2.5 py-2">
+            <span className="text-text-tertiary system-2xs-regular">{t('agents.proxyPort')}</span>
+            <span className="tabular-nums text-text-primary system-xs-medium">
+              {agent.proxy_port !== null ? `127.0.0.1:${agent.proxy_port}` : '-'}
+            </span>
+          </div>
+          <div className="flex flex-col gap-0.5 rounded-md bg-background-default px-2.5 py-2">
+            <span className="text-text-tertiary system-2xs-regular">{t('agents.moduleState')}</span>
+            <span className="truncate tabular-nums text-text-primary system-xs-medium">
+              {agent.module_version ? `${agent.state} · ${agent.module_version}` : agent.state}
+            </span>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-end justify-between gap-2 lg:flex-col lg:items-end lg:justify-end">
+          <Switch
+            size="sm"
+            checked={agent.inject_for_tasks}
+            disabled={isUpdating}
+            label={t('agents.injectForTasks')}
+            onChange={(injectForTasks) => onUpdate(agent.id, { inject_for_tasks: injectForTasks })}
+          />
+          <div className="flex items-center gap-2">
+            <Button
+              size="small"
+              loading={isTesting}
+              disabled={
+                !agent.enabled ||
+                !agent.online ||
+                agent.state !== 'running' ||
+                nodes.length === 0 ||
+                isTesting
+              }
+              onClick={() => onTestDelays(agent.id)}
+            >
+              <span className="icon-[ri--speed-up-line] size-3.5" />
+              {t('agents.testDelays')}
+            </Button>
+            <Button
+              size="small"
+              loading={isSyncing}
+              disabled={!agent.online || isSyncing}
+              onClick={() => onSync(agent.id)}
+            >
+              <span className="icon-[ri--loop-left-line] size-3.5" />
+              {t('agents.sync')}
+            </Button>
+          </div>
+        </div>
+      </div>
+
+      {agent.enabled && !agent.healthy && agent.error && (
+        <Alert
+          tone={agent.online ? 'error' : 'warning'}
+          title={agent.online ? t('agents.errorTitle') : t('agents.offlineTitle')}
+        >
+          <span className="system-xs-regular">{agent.error}</span>
+        </Alert>
+      )}
+    </div>
+  )
+}
+
+export function VpnSettingsSection({ onDirtyChange }: PluginGeneralSettingsSectionProps) {
+  const { t } = useTranslation('vpnSettings')
+  const queryClient = useQueryClient()
+
+  const configQuery = useQuery({
+    queryKey: pluginKeys.globalConfig(PLUGIN_ID),
+    queryFn: () => pluginsApi.getGlobalConfig(PLUGIN_ID),
+  })
+  const agentsQuery = useQuery({
+    queryKey: vpnKeys.agents(),
+    queryFn: vpnApi.agents,
+    refetchInterval: 15_000,
+  })
+  const nodesQuery = useQuery({
+    queryKey: vpnKeys.nodes(),
+    queryFn: vpnApi.nodes,
+  })
+
+  const [form, setForm] = useState<VpnGlobalConfigDraft>(() => normalizeVpnConfig({}))
+  const [baseline, setBaseline] = useState<VpnGlobalConfigDraft>(() => normalizeVpnConfig({}))
+  const [initialized, setInitialized] = useState(false)
+  const [directDomainsText, setDirectDomainsText] = useState('')
+  const syncedUpdatedAtRef = useRef(0)
+  const {
+    updatingAgentIds,
+    testingAgentIds,
+    syncingAgentIds,
+    updateAgent,
+    testDelays,
+    syncAgent,
+  } = useVpnAgentMutations()
+
+  const loadForm = (raw: unknown) => {
+    const next = normalizeVpnConfig(raw)
+    setForm(next)
+    setBaseline(next)
+    setDirectDomainsText(next.direct_domains.join('\n'))
+  }
+
+  const dirty = initialized && JSON.stringify(form) !== JSON.stringify(baseline)
+
+  useEffect(() => {
+    if (!configQuery.data) return
+    if (initialized && (dirty || configQuery.dataUpdatedAt === syncedUpdatedAtRef.current)) return
+    loadForm(configQuery.data.config)
+    syncedUpdatedAtRef.current = configQuery.dataUpdatedAt
+    setInitialized(true)
+  }, [configQuery.data, configQuery.dataUpdatedAt, dirty, initialized])
+
+  useEffect(() => {
+    onDirtyChange(dirty)
+    return () => onDirtyChange(false)
+  }, [dirty, onDirtyChange])
+
+  const saveMutation = useMutation({
+    mutationFn: () => pluginsApi.updateGlobalConfig(PLUGIN_ID, serializeVpnConfig(form)),
+    onSuccess: (response) => {
+      queryClient.setQueryData(pluginKeys.globalConfig(PLUGIN_ID), response)
+      syncedUpdatedAtRef.current = Date.now()
+      loadForm(response.config)
+      void queryClient.invalidateQueries({ queryKey: vpnKeys.all })
+      void queryClient.invalidateQueries({ queryKey: ['client-agents', 'module-catalog'] })
+      toast.success(t('saved'))
+    },
+    onError: (error) => toast.error(errorMessage(error, t('saveFailed'))),
+  })
+
+  const refreshMutation = useMutation({
+    mutationFn: vpnApi.refreshSubscriptions,
+    onSuccess: (response) => {
+      void queryClient.invalidateQueries({ queryKey: vpnKeys.all })
+      toast.success(
+        t('agents.refreshSuccess', {
+          count: response.node_count,
+          synced: response.synced_agent_ids.length,
+        }),
+      )
+    },
+    onError: (error) => toast.error(errorMessage(error, t('agents.refreshFailed'))),
   })
 
   const agents = agentsQuery.data?.agents ?? []
@@ -338,148 +511,22 @@ export function VpnSettingsSection({ onDirtyChange }: PluginGeneralSettingsSecti
           />
         ) : (
           <div className="flex flex-col gap-3">
-            {agents.map((agent) => {
-              const healthBadge = resolveHealthBadge(agent)
-              const isUpdating = updatingAgentIds.includes(agent.id)
-              const isTesting = testingAgentIds.includes(agent.id)
-              const isSyncing = syncingAgentIds.includes(agent.id)
-              const isDuplicate = agent.enabled && Boolean(agent.selected_node) && duplicateNodeSet.has(agent.selected_node)
-              const nodeOptions = buildNodeOptions(nodes, agent, t('nodes.timeout'), t('agents.nodeMissing'))
-              const platformText = [agent.os, agent.arch].filter(Boolean).join('/')
-
-              return (
-                <div
-                  key={agent.id}
-                  className="flex flex-col gap-3 rounded-lg border-[0.5px] border-divider-regular bg-background-section p-4"
-                >
-                  <div className="flex flex-wrap items-center justify-between gap-3">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span className="text-text-primary system-sm-semibold">{agent.name}</span>
-                      <span className="tabular-nums text-text-tertiary system-xs-regular">
-                        {`#${agent.id}${platformText ? ` · ${platformText}` : ''}`}
-                      </span>
-                      <Badge tone={agent.online ? 'green' : 'gray'} size="small">
-                        {agent.online ? t('agents.online') : t('agents.offline')}
-                      </Badge>
-                      <Badge tone={healthBadge.tone} size="small">
-                        {t(healthBadge.key)}
-                      </Badge>
-                      {isDuplicate && (
-                        <Badge tone="orange" size="small">
-                          {t('agents.duplicateBadge')}
-                        </Badge>
-                      )}
-                    </div>
-                    <Switch
-                      checked={agent.enabled}
-                      disabled={isUpdating}
-                      label={t('agents.enabled')}
-                      onChange={(enabled) =>
-                        updateAgentMutation.mutate({ agentId: agent.id, payload: { enabled } })
-                      }
-                    />
-                  </div>
-
-                  <div className="grid grid-cols-1 gap-3 lg:grid-cols-[minmax(220px,1.5fr)_2fr_auto]">
-                    <Field label={t('agents.selectedNode')}>
-                      <SearchableSelect
-                        size="small"
-                        clearable
-                        disabled={isUpdating}
-                        options={nodeOptions}
-                        value={agent.selected_node || null}
-                        placeholder={t('agents.selectedNodePlaceholder')}
-                        searchPlaceholder={t('agents.searchNodePlaceholder')}
-                        emptyText={t('nodes.empty')}
-                        onChange={(value) =>
-                          updateAgentMutation.mutate({
-                            agentId: agent.id,
-                            payload: { selected_node: value ?? '' },
-                          })
-                        }
-                      />
-                    </Field>
-
-                    <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
-                      <div className="flex flex-col gap-0.5 rounded-md bg-background-default px-2.5 py-2">
-                        <span className="text-text-tertiary system-2xs-regular">{t('agents.currentNode')}</span>
-                        <span className="truncate text-text-primary system-xs-medium" title={agent.node || '-'}>
-                          {agent.node || '-'}
-                        </span>
-                      </div>
-                      <div className="flex flex-col gap-0.5 rounded-md bg-background-default px-2.5 py-2">
-                        <span className="text-text-tertiary system-2xs-regular">{t('agents.delay')}</span>
-                        <span className="tabular-nums text-text-primary system-xs-medium">
-                          {typeof agent.delay_ms === 'number' ? `${agent.delay_ms} ms` : '-'}
-                        </span>
-                      </div>
-                      <div className="flex flex-col gap-0.5 rounded-md bg-background-default px-2.5 py-2">
-                        <span className="text-text-tertiary system-2xs-regular">{t('agents.proxyPort')}</span>
-                        <span className="tabular-nums text-text-primary system-xs-medium">
-                          {agent.proxy_port !== null ? `127.0.0.1:${agent.proxy_port}` : '-'}
-                        </span>
-                      </div>
-                      <div className="flex flex-col gap-0.5 rounded-md bg-background-default px-2.5 py-2">
-                        <span className="text-text-tertiary system-2xs-regular">{t('agents.moduleState')}</span>
-                        <span className="truncate tabular-nums text-text-primary system-xs-medium">
-                          {agent.module_version ? `${agent.state} · ${agent.module_version}` : agent.state}
-                        </span>
-                      </div>
-                    </div>
-
-                    <div className="flex flex-wrap items-end justify-between gap-2 lg:flex-col lg:items-end lg:justify-end">
-                      <Switch
-                        size="sm"
-                        checked={agent.inject_for_tasks}
-                        disabled={isUpdating}
-                        label={t('agents.injectForTasks')}
-                        onChange={(injectForTasks) =>
-                          updateAgentMutation.mutate({
-                            agentId: agent.id,
-                            payload: { inject_for_tasks: injectForTasks },
-                          })
-                        }
-                      />
-                      <div className="flex items-center gap-2">
-                        <Button
-                          size="small"
-                          loading={isTesting}
-                          disabled={
-                            !agent.enabled ||
-                            !agent.online ||
-                            agent.state !== 'running' ||
-                            nodes.length === 0 ||
-                            isTesting
-                          }
-                          onClick={() => testDelaysMutation.mutate(agent.id)}
-                        >
-                          <span className="icon-[ri--speed-up-line] size-3.5" />
-                          {t('agents.testDelays')}
-                        </Button>
-                        <Button
-                          size="small"
-                          loading={isSyncing}
-                          disabled={!agent.online || isSyncing}
-                          onClick={() => syncAgentMutation.mutate(agent.id)}
-                        >
-                          <span className="icon-[ri--loop-left-line] size-3.5" />
-                          {t('agents.sync')}
-                        </Button>
-                      </div>
-                    </div>
-                  </div>
-
-                  {agent.enabled && !agent.healthy && agent.error && (
-                    <Alert
-                      tone={agent.online ? 'error' : 'warning'}
-                      title={agent.online ? t('agents.errorTitle') : t('agents.offlineTitle')}
-                    >
-                      <span className="system-xs-regular">{agent.error}</span>
-                    </Alert>
-                  )}
-                </div>
-              )
-            })}
+            {agents.map((agent) => (
+              <VpnAgentCard
+                key={agent.id}
+                agent={agent}
+                nodes={nodes}
+                isDuplicate={
+                  agent.enabled && Boolean(agent.selected_node) && duplicateNodeSet.has(agent.selected_node)
+                }
+                isUpdating={updatingAgentIds.includes(agent.id)}
+                isTesting={testingAgentIds.includes(agent.id)}
+                isSyncing={syncingAgentIds.includes(agent.id)}
+                onUpdate={updateAgent}
+                onTestDelays={testDelays}
+                onSync={syncAgent}
+              />
+            ))}
           </div>
         )}
       </Panel>

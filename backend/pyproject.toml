@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "tasknexus-plugin-vpn"
-version = "0.2.0"
+version = "0.3.0"
 description = "为 TaskNexus Agent 提供本机 VPN 出口"
 requires-python = ">=3.11"
 dependencies = []
