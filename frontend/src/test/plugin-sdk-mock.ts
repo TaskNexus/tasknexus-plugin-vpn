@@ -17,10 +17,6 @@ export function errorMessage(error: unknown, fallback = '操作失败'): string 
   return fallback
 }
 
-export function formatDateTime(value?: string | null): string {
-  return value || '-'
-}
-
 export const pluginKeys = {
   globalConfig: (pluginId: string) => ['platform-plugins', 'global-config', pluginId] as const,
 }
@@ -32,9 +28,14 @@ export const pluginsApi = {
 
 export const toast = { success: vi.fn(), error: vi.fn(), warning: vi.fn() }
 
-export const Alert = ({ title, children }: any) =>
-  React.createElement('div', null, title ? React.createElement('strong', null, title) : null, children)
-export const Badge = ({ children }: any) => React.createElement('span', null, children)
+export const Alert = ({ title, tone, children }: any) =>
+  React.createElement(
+    'div',
+    { role: 'alert', 'data-tone': tone },
+    title ? React.createElement('strong', null, title) : null,
+    children,
+  )
+export const Badge = ({ children, tone }: any) => React.createElement('span', { 'data-tone': tone }, children)
 export const Button = ({ children, onClick, disabled, type = 'button' }: any) =>
   React.createElement('button', { type, onClick, disabled }, children)
 export const EmptyState = ({ title, description }: any) => React.createElement('div', null, title, description)
@@ -63,6 +64,24 @@ export const Loading = () => React.createElement('div', null, 'Loading')
 export const Panel = ({ children, className }: any) => React.createElement('div', { className }, children)
 export const SaveBar = ({ dirty, label, onSave }: any) =>
   dirty ? React.createElement('button', { type: 'button', onClick: onSave }, label) : null
+export const SearchableSelect = ({ options, value, onChange, placeholder, disabled }: any) =>
+  React.createElement(
+    'select',
+    {
+      'aria-label': placeholder || 'select',
+      value: value ?? '',
+      disabled,
+      onChange: (event: any) => onChange?.(event.target.value || null),
+    },
+    React.createElement('option', { value: '' }, placeholder || ''),
+    ...(options || []).map((option: any) =>
+      React.createElement(
+        'option',
+        { key: option.value, value: option.value },
+        option.description ? `${option.label} (${option.description})` : option.label,
+      ),
+    ),
+  )
 export const SecretField = ({ label, value, masked, placeholder, onChange }: any) =>
   React.createElement(
     'label',
@@ -74,13 +93,14 @@ export const SecretField = ({ label, value, masked, placeholder, onChange }: any
       onChange: (event: any) => onChange?.(event.target.value),
     }),
   )
-export const Switch = ({ checked, label, onChange }: any) =>
+export const Switch = ({ checked, label, disabled, onChange }: any) =>
   React.createElement(
     'label',
     null,
     React.createElement('input', {
       type: 'checkbox',
       checked: Boolean(checked),
+      disabled,
       onChange: (event: any) => onChange?.(event.target.checked),
     }),
     label,

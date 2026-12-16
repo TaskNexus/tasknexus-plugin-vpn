@@ -11,7 +11,3 @@ class VpnConfigError(VpnError):
 
 class VpnSubscriptionError(VpnError):
     pass
-
-
-class VpnControllerError(VpnError):
-    pass

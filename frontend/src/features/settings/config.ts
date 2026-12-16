@@ -9,17 +9,22 @@ export type VpnSubscriptionDraft = {
 }
 
 export type VpnGlobalConfigDraft = {
-  enabled: boolean
+  mihomo_version: string
   subscriptions: VpnSubscriptionDraft[]
   manual_proxies: string
   hasSavedManualProxies: boolean
   clearManualProxies: boolean
-  selected_node: string
   direct_domains: string[]
   health_check_url: string
 }
 
+export type DuplicateSelectedNode = {
+  node: string
+  agentNames: string[]
+}
+
 const URL_PATTERN = /^https?:\/\/[^\s'"`]+$/
+const VERSION_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$/
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value)
@@ -36,11 +41,12 @@ export function normalizeVpnConfig(raw: unknown): VpnGlobalConfigDraft {
     for (const item of source.subscriptions) {
       if (!isRecord(item)) continue
       const masked = asText(item.url) === SECRET_MASK
+      const parsedHours = Number(item.refresh_hours)
       subscriptions.push({
         name: asText(item.name),
         url: masked ? '' : asText(item.url),
         savedMasked: masked,
-        refresh_hours: Number.isFinite(Number(item.refresh_hours)) ? Math.trunc(Number(item.refresh_hours)) : 12,
+        refresh_hours: Number.isFinite(parsedHours) ? Math.trunc(parsedHours) : 12,
       })
     }
   }
@@ -49,18 +55,21 @@ export function normalizeVpnConfig(raw: unknown): VpnGlobalConfigDraft {
     ? source.direct_domains.map(asText).filter((item) => item.trim().length > 0)
     : []
   return {
-    enabled: Boolean(source.enabled),
+    mihomo_version: asText(source.mihomo_version).trim(),
     subscriptions,
     manual_proxies: hasSavedManual ? '' : asText(source.manual_proxies),
     hasSavedManualProxies: hasSavedManual,
     clearManualProxies: false,
-    selected_node: asText(source.selected_node),
     direct_domains: directDomains,
     health_check_url: asText(source.health_check_url) || DEFAULT_HEALTH_CHECK_URL,
   }
 }
 
 export function validateVpnConfig(draft: VpnGlobalConfigDraft): string | null {
+  const version = draft.mihomo_version.trim()
+  if (version && !VERSION_PATTERN.test(version)) {
+    return 'mihomoVersionInvalid'
+  }
   const seenNames = new Set<string>()
   for (const item of draft.subscriptions) {
     const name = item.name.trim()
@@ -92,27 +101,34 @@ export function serializeVpnConfig(draft: VpnGlobalConfigDraft) {
     manualProxiesPayload = SECRET_MASK
   }
   return {
-    enabled: draft.enabled,
+    mihomo_version: draft.mihomo_version.trim(),
     subscriptions: draft.subscriptions.map((item) => ({
       name: item.name.trim(),
       url: item.url.trim() || (item.savedMasked ? SECRET_MASK : ''),
       refresh_hours: item.refresh_hours,
     })),
     manual_proxies: manualProxiesPayload,
-    selected_node: draft.selected_node.trim(),
     direct_domains: draft.direct_domains.map((item) => item.trim()).filter(Boolean),
     health_check_url: draft.health_check_url.trim() || DEFAULT_HEALTH_CHECK_URL,
   }
 }
 
-export function formatBytes(bytes: number): string {
-  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B'
-  const units = ['B', 'KB', 'MB', 'GB', 'TB']
-  let value = bytes
-  let unitIndex = 0
-  while (value >= 1024 && unitIndex < units.length - 1) {
-    value /= 1024
-    unitIndex += 1
+export function findDuplicateSelectedNodes(
+  agents: Array<{ name: string; enabled: boolean; selected_node: string }>,
+): DuplicateSelectedNode[] {
+  const grouped = new Map<string, string[]>()
+  for (const agent of agents) {
+    const selectedNode = agent.selected_node.trim()
+    if (!agent.enabled || !selectedNode) continue
+    const members = grouped.get(selectedNode)
+    if (members) {
+      members.push(agent.name)
+    } else {
+      grouped.set(selectedNode, [agent.name])
+    }
   }
-  return `${value >= 100 || unitIndex === 0 ? value.toFixed(0) : value.toFixed(1)} ${units[unitIndex]}`
+  return Array.from(grouped.entries())
+    .filter(([, members]) => members.length >= 2)
+    .sort(([left], [right]) => left.localeCompare(right))
+    .map(([node, agentNames]) => ({ node, agentNames }))
 }

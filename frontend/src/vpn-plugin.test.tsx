@@ -1,48 +1,182 @@
-import { describe, expect, it } from 'vitest'
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import i18next from 'i18next'
+import { I18nextProvider, initReactI18next } from 'react-i18next'
+import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
+import { http, pluginsApi } from '@tasknexus/plugin-sdk'
 import {
   SECRET_MASK,
-  formatBytes,
+  findDuplicateSelectedNodes,
   normalizeVpnConfig,
   serializeVpnConfig,
   validateVpnConfig,
 } from '@/features/settings/config'
+import { VpnSettingsSection } from '@/features/settings/vpn-section'
+import { vpnSettingsLocale } from '@/locales'
+
+const i18n = i18next.createInstance()
+
+beforeAll(async () => {
+  await i18n.use(initReactI18next).init({
+    lng: 'zh',
+    fallbackLng: 'zh',
+    resources: {
+      zh: { vpnSettings: vpnSettingsLocale.zh },
+      en: { vpnSettings: vpnSettingsLocale.en },
+    },
+    interpolation: { escapeValue: false },
+  })
+})
+
+beforeEach(() => {
+  vi.clearAllMocks()
+})
 
 describe('vpn config helpers', () => {
-  it('preserves masked subscription urls and manual proxies when untouched', () => {
+  it('preserves masked subscription urls and manual proxies and omits agents', () => {
     const draft = normalizeVpnConfig({
-      enabled: true,
+      mihomo_version: '1.19.0',
       subscriptions: [{ name: 'primary', url: SECRET_MASK, refresh_hours: 6 }],
       manual_proxies: SECRET_MASK,
-      selected_node: 'HK 01',
       direct_domains: ['npmmirror.com'],
       health_check_url: 'https://www.gstatic.com/generate_204',
+      agents: { '1': { enabled: true, selected_node: 'hk-01' } },
     })
     expect(validateVpnConfig(draft)).toBeNull()
     const payload = serializeVpnConfig(draft)
+    expect(payload.mihomo_version).toBe('1.19.0')
     expect(payload.subscriptions[0].url).toBe(SECRET_MASK)
     expect(payload.manual_proxies).toBe(SECRET_MASK)
+    expect('agents' in payload).toBe(false)
   })
 
-  it('rejects duplicate subscription names and invalid urls', () => {
-    const draft = normalizeVpnConfig({
-      enabled: true,
+  it('rejects invalid mihomo version, duplicate subscription names, and invalid urls', () => {
+    const badVersion = normalizeVpnConfig({ mihomo_version: 'bad version!' })
+    expect(validateVpnConfig(badVersion)).toBe('mihomoVersionInvalid')
+
+    const duplicate = normalizeVpnConfig({
       subscriptions: [
         { name: 'dup', url: 'https://example.com/a', refresh_hours: 12 },
         { name: 'dup', url: 'https://example.com/b', refresh_hours: 12 },
       ],
     })
-    expect(validateVpnConfig(draft)).toBe('subscriptionNameDuplicate')
+    expect(validateVpnConfig(duplicate)).toBe('subscriptionNameDuplicate')
 
     const badUrl = normalizeVpnConfig({
-      enabled: true,
       subscriptions: [{ name: 'main', url: 'ftp://invalid', refresh_hours: 12 }],
     })
     expect(validateVpnConfig(badUrl)).toBe('subscriptionUrlRequired')
   })
 
-  it('formats byte counters cleanly', () => {
-    expect(formatBytes(0)).toBe('0 B')
-    expect(formatBytes(1536)).toBe('1.5 KB')
-    expect(formatBytes(1048576)).toBe('1.0 MB')
+  it('detects duplicate selected nodes only across enabled agents', () => {
+    const warnings = findDuplicateSelectedNodes([
+      { name: 'agent-a', enabled: true, selected_node: 'hk-01' },
+      { name: 'agent-b', enabled: true, selected_node: 'hk-01' },
+      { name: 'agent-c', enabled: false, selected_node: 'jp-01' },
+      { name: 'agent-d', enabled: true, selected_node: 'jp-01' },
+      { name: 'agent-e', enabled: true, selected_node: '' },
+      { name: 'agent-f', enabled: true, selected_node: '' },
+    ])
+    expect(warnings).toEqual([{ node: 'hk-01', agentNames: ['agent-a', 'agent-b'] }])
+  })
+})
+
+describe('VpnSettingsSection', () => {
+  it('renders agents, shows duplicate node warning, and updates agent config', async () => {
+    vi.mocked(pluginsApi.getGlobalConfig).mockResolvedValue({
+      plugin_id: 'vpn',
+      config: {
+        mihomo_version: '1.19.0',
+        subscriptions: [],
+        manual_proxies: '',
+        direct_domains: ['npmmirror.com'],
+        health_check_url: 'https://www.gstatic.com/generate_204',
+        agents: {},
+      },
+      updated_at: null,
+    } as any)
+
+    const agentsResponse = {
+      mihomo_version: '1.19.0',
+      agents: [
+        {
+          id: 1,
+          name: 'agent-alpha',
+          status: 'ONLINE',
+          online: true,
+          os: 'linux',
+          arch: 'x64',
+          enabled: true,
+          selected_node: 'hk-01',
+          inject_for_tasks: false,
+          proxy_port: 24001,
+          controller_port: 24002,
+          healthy: true,
+          state: 'running',
+          module_version: '1.19.0',
+          node: 'hk-01',
+          delay_ms: 32,
+          error: '',
+          delays: { 'hk-01': 32 },
+        },
+        {
+          id: 2,
+          name: 'agent-beta',
+          status: 'ONLINE',
+          online: true,
+          os: 'darwin',
+          arch: 'arm64',
+          enabled: true,
+          selected_node: 'hk-01',
+          inject_for_tasks: true,
+          proxy_port: 24003,
+          controller_port: 24004,
+          healthy: false,
+          state: 'running',
+          module_version: '1.19.0',
+          node: 'hk-01',
+          delay_ms: null,
+          error: '探活超时',
+          delays: {},
+        },
+      ],
+      duplicate_node_warnings: [],
+    }
+
+    vi.mocked(http.get).mockImplementation(async (url: string) => {
+      if (url === '/api/vpn/agents/') return { data: agentsResponse } as any
+      if (url === '/api/vpn/nodes/') {
+        return { data: { nodes: [{ name: 'hk-01', type: 'trojan', source: 'manual', delay_ms: null }] } } as any
+      }
+      throw new Error(`未预期的请求地址：${url}`)
+    })
+    vi.mocked(http.patch).mockResolvedValue({
+      data: { ...agentsResponse.agents[0], inject_for_tasks: true, synced: true },
+    } as any)
+
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    render(
+      <QueryClientProvider client={queryClient}>
+        <I18nextProvider i18n={i18n}>
+          <VpnSettingsSection onDirtyChange={vi.fn()} />
+        </I18nextProvider>
+      </QueryClientProvider>,
+    )
+
+    await waitFor(() => {
+      expect(screen.getByText('agent-alpha')).toBeTruthy()
+      expect(screen.getByText('agent-beta')).toBeTruthy()
+    })
+
+    expect(screen.getByText('检测到多个已启用 Agent 共用同一出口节点')).toBeTruthy()
+    expect(screen.getAllByText('节点复用')).toHaveLength(2)
+    expect(screen.getByText('探活超时')).toBeTruthy()
+
+    const injectToggles = screen.getAllByLabelText('为普通任务注入代理')
+    fireEvent.click(injectToggles[0])
+
+    await waitFor(() => {
+      expect(http.patch).toHaveBeenCalledWith('/api/vpn/agents/1/', { inject_for_tasks: true })
+    })
   })
 })

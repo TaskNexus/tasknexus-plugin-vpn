@@ -1,14 +1,47 @@
 import { http } from '@tasknexus/plugin-sdk'
 
-export type VpnStatus = {
+export type VpnAgentStatus = {
+  id: number
+  name: string
+  status: string
+  online: boolean
+  os: string
+  arch: string
   enabled: boolean
-  ready: boolean
+  selected_node: string
+  inject_for_tasks: boolean
+  proxy_port: number | null
+  controller_port: number | null
+  healthy: boolean
+  state: string
+  module_version: string
   node: string
   delay_ms: number | null
-  checked_at: string
   error: string
-  upload_total: number
-  download_total: number
+  delays: Record<string, number | null>
+}
+
+export type VpnDuplicateNodeWarning = {
+  node: string
+  agent_ids: number[]
+  agent_names: string[]
+  message: string
+}
+
+export type VpnAgentsResponse = {
+  mihomo_version: string
+  agents: VpnAgentStatus[]
+  duplicate_node_warnings: VpnDuplicateNodeWarning[]
+}
+
+export type VpnAgentUpdatePayload = {
+  enabled?: boolean
+  selected_node?: string
+  inject_for_tasks?: boolean
+}
+
+export type VpnAgentUpdateResponse = VpnAgentStatus & {
+  synced: boolean
 }
 
 export type VpnNodeItem = {
@@ -16,45 +49,44 @@ export type VpnNodeItem = {
   type: string
   source: string
   delay_ms: number | null
-  selected: boolean
 }
 
 export type VpnNodesResponse = {
-  current_node: string
   nodes: VpnNodeItem[]
 }
 
-export type VpnConnectionItem = {
-  id: string
-  host: string
-  rule: string
-  upload: number
-  download: number
-  start: string
+export type VpnRefreshResponse = {
+  node_count: number
+  synced_agent_ids: number[]
 }
 
-export type VpnConnectionsResponse = {
-  upload_total: number
-  download_total: number
-  connections: VpnConnectionItem[]
+export type VpnDelayTestResponse = {
+  agent_id: number
+  delays: Record<string, number | null>
+}
+
+export type VpnSyncResponse = {
+  agent_id: number
+  synced: boolean
 }
 
 export const vpnKeys = {
   all: ['plugin-vpn'] as const,
-  status: () => [...vpnKeys.all, 'status'] as const,
+  agents: () => [...vpnKeys.all, 'agents'] as const,
   nodes: () => [...vpnKeys.all, 'nodes'] as const,
-  connections: () => [...vpnKeys.all, 'connections'] as const,
 }
 
 export const vpnApi = {
-  status: () => http.get<VpnStatus>('/api/vpn/status/').then((response) => response.data),
+  agents: () => http.get<VpnAgentsResponse>('/api/vpn/agents/').then((response) => response.data),
+  updateAgent: (agentId: number, payload: VpnAgentUpdatePayload) =>
+    http.patch<VpnAgentUpdateResponse>(`/api/vpn/agents/${agentId}/`, payload).then((response) => response.data),
+  syncAgent: (agentId: number) =>
+    http.post<VpnSyncResponse>(`/api/vpn/agents/${agentId}/sync/`, {}).then((response) => response.data),
+  testAgentDelays: (agentId: number, nodes?: string[]) =>
+    http
+      .post<VpnDelayTestResponse>(`/api/vpn/agents/${agentId}/test-delays/`, nodes ? { nodes } : {})
+      .then((response) => response.data),
   nodes: () => http.get<VpnNodesResponse>('/api/vpn/nodes/').then((response) => response.data),
-  selectNode: (name: string) =>
-    http.post<VpnStatus>('/api/vpn/nodes/select/', { name }).then((response) => response.data),
-  testNodes: () =>
-    http.post<{ delays: Record<string, number | null> }>('/api/vpn/nodes/test/', {}).then((response) => response.data),
   refreshSubscriptions: () =>
-    http.post<VpnStatus>('/api/vpn/subscriptions/refresh/', {}).then((response) => response.data),
-  connections: () =>
-    http.get<VpnConnectionsResponse>('/api/vpn/connections/').then((response) => response.data),
+    http.post<VpnRefreshResponse>('/api/vpn/subscriptions/refresh/', {}).then((response) => response.data),
 }

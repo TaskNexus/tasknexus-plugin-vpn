@@ -2,8 +2,9 @@ from __future__ import annotations
 
 import base64
 import json
-import os
+from typing import Any
 from unittest.mock import MagicMock, patch
+from urllib.parse import quote
 
 from django.core.cache import cache
 from django.test import TestCase, override_settings
@@ -11,22 +12,24 @@ from rest_framework.test import APITestCase
 from rest_framework_simplejwt.tokens import RefreshToken
 import yaml
 
+from plugin_system.crypto import decrypt_secret
 from plugin_system.models import PluginGlobalConfig
 from users.models import User
 
-from . import reconciler, status_cache, subscription
-from .config_schema import SECRET_MASK, VpnGlobalConfigHandler, load_global_config
-from .errors import VpnConfigError, VpnControllerError, VpnSubscriptionError
-from .mihomo import MihomoClient
-from .render import PROXY_GROUP_NAME, marker_domain, render, render_bootstrap
-from .services import egress_service
-
-GATEWAY_ENV = {
-    "CONTROLLER_SECRET": "ctrl-secret-123456",
-    "RUNNER_PROXY_PASSWORD": "runner-pwd-123456",
-    "SERVICES_PROXY_PASSWORD": "services-pwd-123456",
-    "VPN_CONTROLLER_URL": "http://vpn-gateway:9090",
-}
+from . import status_cache, subscription
+from .config_schema import (
+    PLUGIN_ID,
+    PORT_RANGE_END,
+    PORT_RANGE_START,
+    SECRET_MASK,
+    VpnGlobalConfigHandler,
+    agent_controller_secret_key,
+    agent_proxy_password_key,
+    update_agent_config,
+)
+from .errors import VpnConfigError, VpnSubscriptionError
+from .render import PROXY_GROUP_NAME, render_for_agent
+from .services import MIHOMO_MODULE_ID, egress_service, vpn_module_provider
 
 TEST_CACHES = {
     "default": {
@@ -35,35 +38,81 @@ TEST_CACHES = {
     }
 }
 
+SAMPLE_NODES: list[dict[str, Any]] = [
+    {"name": "hk-01", "type": "trojan", "server": "203.0.113.10", "port": 443, "password": "sample-trojan-password"},
+    {"name": "jp-01", "type": "vmess", "server": "203.0.113.11", "port": 443, "uuid": "11111111-1111-1111-1111-111111111111"},
+]
+
+MANUAL_NODES_YAML = (
+    "- name: hk-01\n"
+    "  type: trojan\n"
+    "  server: 203.0.113.10\n"
+    "  port: 443\n"
+    "  password: sample-password-1\n"
+    "- name: jp-01\n"
+    "  type: trojan\n"
+    "  server: 203.0.113.11\n"
+    "  port: 443\n"
+    "  password: sample-password-2\n"
+)
+
+
+def _make_config(*, selected_node: str = "hk-01", direct_domains: list[str] | None = None) -> dict[str, Any]:
+    return {
+        "mihomo_version": "1.19.0",
+        "subscriptions": [],
+        "direct_domains": direct_domains or [],
+        "health_check_url": "https://www.gstatic.com/generate_204",
+        "agents": {
+            "7": {
+                "enabled": True,
+                "selected_node": selected_node,
+                "inject_for_tasks": False,
+                "proxy_port": 24001,
+                "controller_port": 24002,
+            }
+        },
+    }
+
+
+def _make_agent_secrets() -> dict[str, str]:
+    return {
+        "proxy_password": "proxy-secret-value+with/chars",
+        "controller_secret": "controller-secret-value",
+    }
+
 
 @override_settings(CACHES=TEST_CACHES)
 class VpnRenderTests(TestCase):
     def tearDown(self):
         cache.clear()
 
-    def test_render_rejects_missing_gateway_env(self):
-        with patch.dict(os.environ, {}, clear=True):
-            with self.assertRaises(VpnConfigError):
-                render_bootstrap()
-            with self.assertRaises(VpnConfigError):
-                render({"direct_domains": []}, [{"name": "hk-1", "type": "trojan", "server": "1.2.3.4", "port": 443}])
+    def test_render_rejects_empty_nodes_and_missing_credentials(self):
+        with self.assertRaises(VpnConfigError):
+            render_for_agent(_make_config(), _make_agent_secrets(), [], 7)
+        with self.assertRaises(VpnConfigError):
+            render_for_agent(_make_config(), {}, SAMPLE_NODES, 7)
+        with self.assertRaises(VpnConfigError):
+            render_for_agent(_make_config(), _make_agent_secrets(), SAMPLE_NODES, 999)
 
-    def test_render_rejects_empty_nodes(self):
-        with patch.dict(os.environ, GATEWAY_ENV, clear=False):
-            with self.assertRaises(VpnConfigError):
-                render({"direct_domains": []}, [])
-
-    def test_render_places_private_cidrs_before_direct_domains_and_no_direct_in_group(self):
-        nodes = [
-            {"name": "hk-01", "type": "trojan", "server": "1.2.3.4", "port": 443, "password": "secret"},
-            {"name": "jp-01", "type": "vmess", "server": "5.6.7.8", "port": 443, "uuid": "u-1"},
-        ]
-        with patch.dict(os.environ, GATEWAY_ENV, clear=False):
-            payload, digest = render({"direct_domains": ["npmmirror.com"]}, nodes)
+    def test_render_for_agent_binds_loopback_and_orders_rules(self):
+        payload, metadata = render_for_agent(
+            _make_config(selected_node="hk-01", direct_domains=["npmmirror.com"]),
+            _make_agent_secrets(),
+            SAMPLE_NODES,
+            7,
+        )
         parsed = yaml.safe_load(payload)
-        self.assertEqual(parsed["secret"], GATEWAY_ENV["CONTROLLER_SECRET"])
-        self.assertIn("runner:runner-pwd-123456", parsed["authentication"])
-        self.assertIn("services:services-pwd-123456", parsed["authentication"])
+        self.assertEqual(parsed["mixed-port"], 24001)
+        self.assertEqual(parsed["bind-address"], "127.0.0.1")
+        self.assertIs(parsed["allow-lan"], False)
+        self.assertEqual(parsed["authentication"], ["agent:proxy-secret-value+with/chars"])
+        self.assertEqual(parsed["external-controller"], "127.0.0.1:24002")
+        self.assertEqual(parsed["secret"], "controller-secret-value")
+        self.assertEqual(parsed["mode"], "rule")
+        self.assertEqual(parsed["profile"], {"store-selected": False})
+        self.assertEqual([node["name"] for node in parsed["proxies"]], ["hk-01", "jp-01"])
+
         groups = parsed["proxy-groups"]
         self.assertEqual(len(groups), 1)
         self.assertEqual(groups[0]["name"], PROXY_GROUP_NAME)
@@ -72,11 +121,36 @@ class VpnRenderTests(TestCase):
         self.assertNotIn("DIRECT", groups[0]["proxies"])
 
         rules = parsed["rules"]
-        self.assertEqual(rules[0], f"DOMAIN,{marker_domain(digest)},REJECT")
         loopback_index = rules.index("IP-CIDR,127.0.0.0/8,REJECT,no-resolve")
+        rfc1918_index = rules.index("IP-CIDR,192.168.0.0/16,REJECT,no-resolve")
+        ipv6_index = rules.index("IP-CIDR6,fe80::/10,REJECT,no-resolve")
         direct_index = rules.index("DOMAIN-SUFFIX,npmmirror.com,DIRECT")
         self.assertLess(loopback_index, direct_index)
+        self.assertLess(rfc1918_index, direct_index)
+        self.assertLess(ipv6_index, direct_index)
         self.assertEqual(rules[-1], f"MATCH,{PROXY_GROUP_NAME}")
+        self.assertEqual(metadata["selected_node"], "hk-01")
+        self.assertEqual(metadata["agent_id"], 7)
+
+    def test_changing_selected_node_updates_yaml_and_digest(self):
+        first_yaml, first_metadata = render_for_agent(
+            _make_config(selected_node="hk-01"),
+            _make_agent_secrets(),
+            SAMPLE_NODES,
+            7,
+        )
+        second_yaml, second_metadata = render_for_agent(
+            _make_config(selected_node="jp-01"),
+            _make_agent_secrets(),
+            SAMPLE_NODES,
+            7,
+        )
+        self.assertNotEqual(first_yaml, second_yaml)
+        self.assertNotEqual(first_metadata["digest"], second_metadata["digest"])
+        parsed_second = yaml.safe_load(second_yaml)
+        self.assertEqual([node["name"] for node in parsed_second["proxies"]], ["jp-01", "hk-01"])
+        self.assertEqual(parsed_second["proxy-groups"][0]["proxies"], ["jp-01", "hk-01"])
+        self.assertEqual(second_metadata["selected_node"], "jp-01")
 
 
 @override_settings(CACHES=TEST_CACHES)
@@ -108,8 +182,8 @@ class VpnSubscriptionTests(TestCase):
             f"ss://{ss_userinfo}@203.0.113.13:8388#SS%20US",
             "hy2://hy2-pass@203.0.113.14:8443?sni=hy2.example.com&obfs=salamander&obfs-password=obf#HY2%20KR",
         ]
-        encoded_sub = base64.b64encode("\n".join(lines).encode("utf-8")).decode("ascii")
-        parsed = subscription.parse_subscription_payload(encoded_sub)
+        encoded_subscription = base64.b64encode("\n".join(lines).encode("utf-8")).decode("ascii")
+        parsed = subscription.parse_subscription_payload(encoded_subscription)
         cleaned = subscription.sanitize_nodes(parsed)
         by_type = {item["type"]: item for item in cleaned}
         self.assertEqual(set(by_type.keys()), {"vmess", "vless", "trojan", "ss", "hysteria2"})
@@ -125,7 +199,7 @@ class VpnSubscriptionTests(TestCase):
             {"name": "loopback", "type": "trojan", "server": "127.0.0.1", "port": 9090},
             {"name": "private10", "type": "trojan", "server": "10.96.0.1", "port": 443},
             {"name": "cgnat", "type": "trojan", "server": "100.64.0.5", "port": 443},
-            {"name": "k8s-svc", "type": "trojan", "server": "backend.tasknexus.svc.cluster.local", "port": 8000},
+            {"name": "k8s-service", "type": "trojan", "server": "backend.tasknexus.svc.cluster.local", "port": 8000},
             {"name": "DIRECT", "type": "trojan", "server": "203.0.113.21", "port": 443},
             {"name": PROXY_GROUP_NAME, "type": "trojan", "server": "203.0.113.22", "port": 443},
         ]
@@ -135,11 +209,13 @@ class VpnSubscriptionTests(TestCase):
         self.assertNotIn("dialer-proxy", cleaned[0])
 
     def test_deduplicate_nodes_across_sources(self):
-        node_a = {"name": "HK 01", "type": "trojan", "server": "203.0.113.1", "port": 443}
-        node_b = {"name": "HK 01", "type": "trojan", "server": "203.0.113.2", "port": 443}
-        merged, metadata = subscription.deduplicate_and_limit_nodes([("subA", [node_a]), ("subB", [node_b])])
-        self.assertEqual([item["name"] for item in merged], ["HK 01", "subB/HK 01"])
-        self.assertEqual(metadata[1]["source"], "subB")
+        node_first = {"name": "HK 01", "type": "trojan", "server": "203.0.113.1", "port": 443}
+        node_second = {"name": "HK 01", "type": "trojan", "server": "203.0.113.2", "port": 443}
+        merged, metadata = subscription.deduplicate_and_limit_nodes(
+            [("sourceA", [node_first]), ("sourceB", [node_second])]
+        )
+        self.assertEqual([item["name"] for item in merged], ["HK 01", "sourceB/HK 01"])
+        self.assertEqual(metadata[1]["source"], "sourceB")
 
     def test_subscription_fallback_when_refresh_fails(self):
         config = {"subscriptions": [{"name": "main", "refresh_hours": 1}]}
@@ -155,182 +231,341 @@ class VpnSubscriptionTests(TestCase):
 
 
 @override_settings(CACHES=TEST_CACHES)
-class VpnConfigAndReconcilerTests(TestCase):
+class VpnConfigAndServiceTests(TestCase):
     def setUp(self):
         cache.clear()
+        PluginGlobalConfig.objects.filter(plugin_id=PLUGIN_ID).delete()
 
     def tearDown(self):
         cache.clear()
 
-    def test_config_handler_encrypts_and_masks_secrets(self):
+    def test_config_handler_preserves_secrets_and_agents_and_never_leaks_credentials(self):
         handler = VpnGlobalConfigHandler()
-        manual_yaml = "- name: 手填节点\n  type: trojan\n  server: 203.0.113.99\n  port: 443\n  password: p1\n"
-        normalized, secrets = handler.validate_and_split(
+        normalized, stored_secrets = handler.validate_and_split(
             {
-                "enabled": True,
+                "mihomo_version": "1.19.0",
                 "subscriptions": [{"name": "airport", "url": "https://secret.example.com/sub?token=abc", "refresh_hours": 6}],
-                "manual_proxies": manual_yaml,
+                "manual_proxies": MANUAL_NODES_YAML,
                 "direct_domains": ["npmmirror.com"],
             },
             {},
             {},
         )
         self.assertNotIn("url", normalized["subscriptions"][0])
-        serialized = handler.serialize_with_secrets(normalized, secrets)
+        PluginGlobalConfig.objects.create(plugin_id=PLUGIN_ID, config=normalized, secrets=stored_secrets)
+
+        _, entry = update_agent_config(3, enabled=True, selected_node="hk-01", inject_for_tasks=True)
+        self.assertGreaterEqual(entry["proxy_port"], PORT_RANGE_START)
+        self.assertLessEqual(entry["proxy_port"], PORT_RANGE_END)
+        self.assertGreaterEqual(entry["controller_port"], PORT_RANGE_START)
+        self.assertLessEqual(entry["controller_port"], PORT_RANGE_END)
+        self.assertNotEqual(entry["proxy_port"], entry["controller_port"])
+
+        record = PluginGlobalConfig.objects.get(plugin_id=PLUGIN_ID)
+        password_ciphertext = record.secrets[agent_proxy_password_key(3)]
+        controller_ciphertext = record.secrets[agent_controller_secret_key(3)]
+        self.assertTrue(decrypt_secret(password_ciphertext))
+        self.assertTrue(decrypt_secret(controller_ciphertext))
+
+        _, updated_entry = update_agent_config(3, selected_node="jp-01")
+        self.assertEqual(updated_entry["proxy_port"], entry["proxy_port"])
+        self.assertEqual(updated_entry["controller_port"], entry["controller_port"])
+
+        record.refresh_from_db()
+        serialized = handler.serialize_with_secrets(record.config, record.secrets)
         self.assertEqual(serialized["subscriptions"][0]["url"], SECRET_MASK)
         self.assertEqual(serialized["manual_proxies"], SECRET_MASK)
+        self.assertNotIn("proxy_password", serialized["agents"]["3"])
+        self.assertNotIn("controller_secret", serialized["agents"]["3"])
 
-        _, kept_secrets = handler.validate_and_split(
+        next_config, next_secrets = handler.validate_and_split(
             {
-                "enabled": True,
+                "mihomo_version": "1.19.1",
                 "subscriptions": [{"name": "airport", "url": SECRET_MASK, "refresh_hours": 12}],
                 "manual_proxies": SECRET_MASK,
                 "direct_domains": [],
             },
-            normalized,
-            secrets,
+            record.config,
+            record.secrets,
         )
-        self.assertEqual(kept_secrets, secrets)
+        self.assertEqual(next_config["agents"]["3"]["proxy_port"], entry["proxy_port"])
+        self.assertEqual(next_secrets[agent_proxy_password_key(3)], password_ciphertext)
+        self.assertEqual(next_secrets[agent_controller_secret_key(3)], controller_ciphertext)
 
-    def test_reconcile_push_fallback_node_and_disable_rollback(self):
+    def test_module_provider_emits_only_for_vpn_feature_and_enabled_agent(self):
         handler = VpnGlobalConfigHandler()
-        manual_yaml = "- name: JP 01\n  type: trojan\n  server: 203.0.113.50\n  port: 443\n  password: p1\n"
-        normalized, secrets = handler.validate_and_split(
-            {
-                "enabled": True,
-                "manual_proxies": manual_yaml,
-                "selected_node": "deleted-node",
-            },
+        normalized, stored_secrets = handler.validate_and_split(
+            {"mihomo_version": "1.19.0", "manual_proxies": MANUAL_NODES_YAML, "direct_domains": ["npmmirror.com"]},
             {},
             {},
         )
-        PluginGlobalConfig.objects.create(plugin_id="vpn", config=normalized, secrets=secrets)
+        PluginGlobalConfig.objects.create(plugin_id=PLUGIN_ID, config=normalized, secrets=stored_secrets)
+        update_agent_config(10, enabled=True, selected_node="jp-01")
+        update_agent_config(11, enabled=False, selected_node="hk-01")
 
-        fake_client = MagicMock(spec=MihomoClient)
-        fake_client.current_marker.return_value = ""
-        fake_client.probe.return_value = {"ready": True, "node": "JP 01", "delay_ms": 88, "error": ""}
-        fake_client.is_reject_all.return_value = False
+        self.assertEqual(vpn_module_provider.get_module_specs({"id": 10, "features": ["ai"]}), [])
+        self.assertEqual(vpn_module_provider.get_module_specs({"id": 11, "features": ["vpn"]}), [])
+        self.assertEqual(vpn_module_provider.get_module_specs({"id": 12, "features": ["vpn"]}), [])
 
-        with patch.dict(os.environ, GATEWAY_ENV, clear=False), patch.object(
-            reconciler, "MihomoClient", return_value=fake_client
-        ):
-            status_data = reconciler.reconcile_once(run_probe=True)
-            self.assertTrue(status_data["ready"])
-            self.assertEqual(status_data["node"], "JP 01")
-            fake_client.select.assert_called_once_with(PROXY_GROUP_NAME, "JP 01")
-            fake_client.assert_auth_required.assert_called_once()
-            self.assertTrue(egress_service.is_ready())
-            self.assertEqual(egress_service.proxy_url(), "http://services:services-pwd-123456@vpn-gateway:7890")
+        specs = vpn_module_provider.get_module_specs({"id": 10, "features": ["vpn", "ai"]})
+        self.assertEqual(len(specs), 1)
+        spec = specs[0]
+        self.assertEqual(spec["id"], MIHOMO_MODULE_ID)
+        self.assertEqual(spec["kind"], "service")
+        self.assertEqual(spec["version"], "1.19.0")
+        self.assertEqual(spec["bins"], {"mihomo": "mihomo"})
+        self.assertEqual(spec["config_files"][0]["path"], "config.yaml")
+        self.assertEqual(spec["config_files"][0]["mode"], "0600")
+        self.assertIs(spec["config_files"][0]["secret"], True)
+        self.assertEqual(spec["health_probe"]["type"], "mihomo_controller")
+        self.assertEqual(spec["health_probe"]["group"], PROXY_GROUP_NAME)
+        rendered = yaml.safe_load(spec["config_files"][0]["content"])
+        self.assertEqual(rendered["proxy-groups"][0]["proxies"][0], "jp-01")
+        self.assertEqual(spec["health_probe"]["controller_url"], f"http://{rendered['external-controller']}")
+        self.assertEqual(spec["health_probe"]["secret"], rendered["secret"])
 
-            PluginGlobalConfig.objects.filter(plugin_id="vpn").update(config={**normalized, "enabled": False})
-            disabled_status = reconciler.reconcile_once(run_probe=True)
-            self.assertFalse(disabled_status["enabled"])
-            self.assertFalse(disabled_status["ready"])
-            self.assertFalse(egress_service.is_ready())
-            self.assertIsNone(egress_service.proxy_url())
-            self.assertEqual(fake_client.put_config.call_count, 2)
-            bootstrap_yaml = yaml.safe_load(fake_client.put_config.call_args.args[0])
-            self.assertEqual(bootstrap_yaml["rules"], ["MATCH,REJECT"])
-
-    def test_trigger_reconcile_marks_unhealthy_with_sanitized_error(self):
-        PluginGlobalConfig.objects.create(
-            plugin_id="vpn",
-            config={"enabled": True, "subscriptions": [], "selected_node": "", "direct_domains": [], "health_check_url": "https://www.gstatic.com/generate_204"},
-            secrets={},
+        PluginGlobalConfig.objects.filter(plugin_id=PLUGIN_ID).update(
+            config={**PluginGlobalConfig.objects.get(plugin_id=PLUGIN_ID).config, "mihomo_version": ""}
         )
-        with patch.dict(os.environ, GATEWAY_ENV, clear=False), patch.object(
-            reconciler,
-            "reconcile_once",
-            side_effect=VpnControllerError("访问 https://sub.example.com?token=secret Bearer abc 失败"),
-        ):
-            result = reconciler.trigger_reconcile()
-            self.assertFalse(result["ready"])
-            self.assertNotIn("token=secret", result["error"])
-            self.assertNotIn("Bearer abc", result["error"])
+        self.assertEqual(vpn_module_provider.get_module_specs({"id": 10, "features": ["vpn"]}), [])
+
+        catalog = vpn_module_provider.get_module_catalog()
+        self.assertEqual(len(catalog), 1)
+        self.assertEqual(catalog[0]["id"], MIHOMO_MODULE_ID)
+        self.assertEqual(catalog[0]["kind"], "service")
+        self.assertEqual(catalog[0]["source_type"], "url")
+        self.assertEqual(catalog[0]["binary_name"], "mihomo")
+        self.assertIn("linux-x64", catalog[0]["urls_by_platform"])
+        self.assertIn("darwin-arm64", catalog[0]["urls_by_platform"])
+        self.assertIn("windows-x64", catalog[0]["urls_by_platform"])
+
+    def test_proxy_env_respects_enabled_inject_for_tasks_and_no_proxy(self):
+        handler = VpnGlobalConfigHandler()
+        normalized, stored_secrets = handler.validate_and_split(
+            {"mihomo_version": "1.19.0", "direct_domains": ["npmmirror.com"]},
+            {},
+            {},
+        )
+        PluginGlobalConfig.objects.create(plugin_id=PLUGIN_ID, config=normalized, secrets=stored_secrets)
+        self.assertEqual(egress_service.proxy_env(5, for_task=False), {})
+
+        _, entry = update_agent_config(5, enabled=True, inject_for_tasks=False)
+        record = PluginGlobalConfig.objects.get(plugin_id=PLUGIN_ID)
+        raw_password = decrypt_secret(record.secrets[agent_proxy_password_key(5)])
+        expected_url = f"http://agent:{quote(raw_password, safe='')}@127.0.0.1:{entry['proxy_port']}"
+
+        with patch("tasknexus_vpn.services.get_site_url", return_value="https://platform.example.com:8443"):
+            self.assertEqual(egress_service.proxy_env(5, for_task=True), {})
+            environment = egress_service.proxy_env(5, for_task=False)
+            for key in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
+                self.assertEqual(environment[key], expected_url)
+            self.assertEqual(environment["NO_PROXY"], environment["no_proxy"])
+            no_proxy_items = environment["NO_PROXY"].split(",")
+            for required_entry in (
+                "127.0.0.1",
+                "localhost",
+                "::1",
+                "10.0.0.0/8",
+                "172.16.0.0/12",
+                "192.168.0.0/16",
+                "platform.example.com",
+                "npmmirror.com",
+            ):
+                self.assertIn(required_entry, no_proxy_items)
+
+            update_agent_config(5, inject_for_tasks=True)
+            task_environment = egress_service.proxy_env(5, for_task=True)
+            self.assertEqual(task_environment["HTTPS_PROXY"], expected_url)
+
+            update_agent_config(5, enabled=False)
+            self.assertEqual(egress_service.proxy_env(5, for_task=False), {})
+
+    def test_status_reflects_online_running_and_health_probe(self):
+        fake_modules = MagicMock()
+        with patch("tasknexus_vpn.services.get_modules_service", return_value=fake_modules):
+            fake_modules.get_agent_info.return_value = {"id": 8, "status": "ONLINE", "features": ["vpn"]}
+            fake_modules.get_agent_module_state.return_value = None
+            disabled = egress_service.status(8)
+            self.assertFalse(disabled["enabled"])
+            self.assertFalse(disabled["healthy"])
+
+            _, entry = update_agent_config(8, enabled=True, selected_node="hk-01")
+
+            stopped = egress_service.status(8)
+            self.assertTrue(stopped["enabled"])
+            self.assertFalse(stopped["healthy"])
+            self.assertEqual(stopped["proxy_port"], entry["proxy_port"])
+
+            fake_modules.get_agent_module_state.return_value = {
+                "id": MIHOMO_MODULE_ID,
+                "state": "running",
+                "error": "",
+                "health": {"ok": False, "error": "连接 https://secret.example.com Bearer tok 失败"},
+            }
+            failed_probe = egress_service.status(8)
+            self.assertFalse(failed_probe["healthy"])
+            self.assertNotIn("secret.example.com", failed_probe["error"])
+            self.assertNotIn("Bearer tok", failed_probe["error"])
+
+            fake_modules.get_agent_module_state.return_value = {
+                "id": MIHOMO_MODULE_ID,
+                "state": "running",
+                "error": "",
+                "health": {"ok": True, "node": "hk-01", "delay_ms": 42, "error": ""},
+            }
+            healthy = egress_service.status(8)
+            self.assertTrue(healthy["healthy"])
+            self.assertEqual(healthy["node"], "hk-01")
+            self.assertEqual(healthy["delay_ms"], 42)
+            self.assertEqual(healthy["state"], "running")
+            self.assertEqual(healthy["error"], "")
+
+            fake_modules.get_agent_info.return_value = {"id": 8, "status": "OFFLINE", "features": ["vpn"]}
+            offline = egress_service.status(8)
+            self.assertFalse(offline["healthy"])
 
 
 @override_settings(CACHES=TEST_CACHES)
 class VpnApiViewTests(APITestCase):
     def setUp(self):
         cache.clear()
-        self.owner = User.objects.create_user(username="vpn_owner", password="pwd", platform_role="OWNER")
-        self.developer = User.objects.create_user(username="vpn_dev", password="pwd", platform_role="DEVELOPER")
+        PluginGlobalConfig.objects.filter(plugin_id=PLUGIN_ID).delete()
+        self.owner = User.objects.create_user(username="vpn_owner", password="test-password-1", platform_role="OWNER")
+        self.developer = User.objects.create_user(
+            username="vpn_dev", password="test-password-2", platform_role="DEVELOPER"
+        )
 
     def tearDown(self):
         cache.clear()
 
-    def _auth(self, user: User):
+    def _authenticate(self, user: User):
         token = str(RefreshToken.for_user(user).access_token)
         self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {token}")
 
     def test_non_owner_is_forbidden(self):
-        self._auth(self.developer)
-        response = self.client.get("/api/vpn/status/")
+        self._authenticate(self.developer)
+        response = self.client.get("/api/vpn/agents/")
         self.assertEqual(response.status_code, 403)
 
-    def test_status_nodes_select_and_connections_sanitization(self):
-        self._auth(self.owner)
-        PluginGlobalConfig.objects.create(
-            plugin_id="vpn",
-            config={
-                "enabled": True,
-                "subscriptions": [],
-                "selected_node": "HK 01",
-                "direct_domains": [],
-                "health_check_url": "https://www.gstatic.com/generate_204",
-            },
-            secrets={},
+    def test_agent_endpoints_and_duplicate_warnings(self):
+        self._authenticate(self.owner)
+        handler = VpnGlobalConfigHandler()
+        normalized, stored_secrets = handler.validate_and_split(
+            {"mihomo_version": "1.19.0", "manual_proxies": MANUAL_NODES_YAML},
+            {},
+            {},
         )
-        status_cache.set_status(enabled=True, ready=True, node="HK 01", delay_ms=42)
-        cache.set(subscription.NODE_METADATA_CACHE_KEY, [{"name": "HK 01", "type": "trojan", "source": "main"}])
+        PluginGlobalConfig.objects.create(plugin_id=PLUGIN_ID, config=normalized, secrets=stored_secrets)
+        cache.set(
+            subscription.NODE_METADATA_CACHE_KEY,
+            [
+                {"name": "hk-01", "type": "trojan", "source": "manual"},
+                {"name": "jp-01", "type": "trojan", "source": "manual"},
+            ],
+        )
 
-        fake_client = MagicMock(spec=MihomoClient)
-        fake_client.get_connections.return_value = {
-            "uploadTotal": 1024,
-            "downloadTotal": 2048,
-            "connections": [
+        agent_first = {
+            "id": 1,
+            "name": "agent-alpha",
+            "status": "ONLINE",
+            "os": "linux",
+            "arch": "x64",
+            "features": ["vpn"],
+            "modules_state": [
                 {
-                    "id": "c1",
-                    "upload": 100,
-                    "download": 200,
-                    "start": "2026-12-14T00:00:00Z",
-                    "rule": "Match",
-                    "rulePayload": "",
-                    "chains": ["HK 01", "出口"],
-                    "metadata": {
-                        "host": "api.anthropic.com",
-                        "destinationPort": "443",
-                        "sourceIP": "10.244.1.9",
-                    },
+                    "id": MIHOMO_MODULE_ID,
+                    "version": "1.19.0",
+                    "state": "running",
+                    "error": "",
+                    "health": {"ok": True, "node": "hk-01", "delay_ms": 35, "error": ""},
                 }
             ],
         }
-        fake_client.get_group.return_value = {"now": "HK 01", "all": ["HK 01", "JP 01"]}
-        fake_client.probe.return_value = {"ready": True, "node": "JP 01", "delay_ms": 65, "error": ""}
+        agent_second = {
+            "id": 2,
+            "name": "agent-beta",
+            "status": "OFFLINE",
+            "os": "darwin",
+            "arch": "arm64",
+            "features": ["vpn"],
+            "modules_state": [],
+        }
+        agent_plain = {
+            "id": 3,
+            "name": "agent-plain",
+            "status": "ONLINE",
+            "os": "linux",
+            "arch": "x64",
+            "features": ["ai"],
+            "modules_state": [],
+        }
+        agents_by_id = {1: agent_first, 2: agent_second, 3: agent_plain}
 
-        with patch.dict(os.environ, GATEWAY_ENV, clear=False), patch(
-            "tasknexus_vpn.views.MihomoClient", return_value=fake_client
-        ):
-            status_resp = self.client.get("/api/vpn/status/")
-            self.assertEqual(status_resp.status_code, 200)
-            self.assertEqual(status_resp.data["upload_total"], 1024)
-            self.assertEqual(status_resp.data["download_total"], 2048)
+        fake_modules = MagicMock()
+        fake_modules.list_agents.return_value = [agent_first, agent_second]
+        fake_modules.get_agent_info.side_effect = lambda agent_id: agents_by_id.get(agent_id)
+        fake_modules.trigger_sync.side_effect = lambda agent_id: agent_id == 1
+        fake_modules.invoke_action.return_value = {
+            "module_id": MIHOMO_MODULE_ID,
+            "ok": True,
+            "result": {"delays": {"hk-01": 31, "jp-01": None}},
+            "error": "",
+        }
 
-            nodes_resp = self.client.get("/api/vpn/nodes/")
-            self.assertEqual(nodes_resp.status_code, 200)
-            self.assertEqual(len(nodes_resp.data["nodes"]), 2)
-            self.assertNotIn("server", nodes_resp.data["nodes"][0])
-            self.assertNotIn("password", nodes_resp.data["nodes"][0])
+        with patch("tasknexus_vpn.services.get_modules_service", return_value=fake_modules):
+            rejected = self.client.patch("/api/vpn/agents/3/", {"enabled": True}, format="json")
+            self.assertEqual(rejected.status_code, 400)
 
-            select_resp = self.client.post("/api/vpn/nodes/select/", {"name": "JP 01"}, format="json")
-            self.assertEqual(select_resp.status_code, 200)
-            self.assertEqual(select_resp.data["node"], "JP 01")
-            reloaded_config, _, _ = load_global_config()
-            self.assertEqual(reloaded_config["selected_node"], "JP 01")
+            missing = self.client.patch("/api/vpn/agents/99/", {"enabled": True}, format="json")
+            self.assertEqual(missing.status_code, 404)
 
-            conn_resp = self.client.get("/api/vpn/connections/")
-            self.assertEqual(conn_resp.status_code, 200)
-            conn_item = conn_resp.data["connections"][0]
-            self.assertEqual(conn_item["host"], "api.anthropic.com:443")
-            self.assertNotIn("sourceIP", conn_item)
-            self.assertNotIn("chains", conn_item)
+            first_patch = self.client.patch(
+                "/api/vpn/agents/1/",
+                {"enabled": True, "selected_node": "hk-01", "inject_for_tasks": True},
+                format="json",
+            )
+            self.assertEqual(first_patch.status_code, 200)
+            self.assertTrue(first_patch.data["enabled"])
+            self.assertTrue(first_patch.data["synced"])
+            self.assertNotIn("proxy_password", first_patch.data)
+            self.assertNotIn("controller_secret", first_patch.data)
+            fake_modules.trigger_sync.assert_called_with(1)
+
+            second_patch = self.client.patch(
+                "/api/vpn/agents/2/",
+                {"enabled": True, "selected_node": "hk-01"},
+                format="json",
+            )
+            self.assertEqual(second_patch.status_code, 200)
+            self.assertFalse(second_patch.data["synced"])
+
+            list_response = self.client.get("/api/vpn/agents/")
+            self.assertEqual(list_response.status_code, 200)
+            self.assertEqual(len(list_response.data["agents"]), 2)
+            self.assertEqual(len(list_response.data["duplicate_node_warnings"]), 1)
+            self.assertEqual(list_response.data["duplicate_node_warnings"][0]["node"], "hk-01")
+            self.assertEqual(list_response.data["duplicate_node_warnings"][0]["agent_ids"], [1, 2])
+
+            delay_response = self.client.post("/api/vpn/agents/1/test-delays/", {}, format="json")
+            self.assertEqual(delay_response.status_code, 200)
+            self.assertEqual(delay_response.data["delays"], {"hk-01": 31, "jp-01": None})
+            self.assertEqual(status_cache.get_agent_delays(1), {"hk-01": 31, "jp-01": None})
+
+            sync_offline = self.client.post("/api/vpn/agents/2/sync/", {}, format="json")
+            self.assertEqual(sync_offline.status_code, 409)
+
+            sync_online = self.client.post("/api/vpn/agents/1/sync/", {}, format="json")
+            self.assertEqual(sync_online.status_code, 200)
+            self.assertTrue(sync_online.data["synced"])
+
+            nodes_response = self.client.get("/api/vpn/nodes/?agent_id=1")
+            self.assertEqual(nodes_response.status_code, 200)
+            self.assertEqual(nodes_response.data["nodes"][0]["delay_ms"], 31)
+            self.assertNotIn("server", nodes_response.data["nodes"][0])
+            self.assertNotIn("password", nodes_response.data["nodes"][0])
+
+            fake_modules.trigger_sync.reset_mock()
+            refresh_response = self.client.post("/api/vpn/subscriptions/refresh/", {}, format="json")
+            self.assertEqual(refresh_response.status_code, 200)
+            self.assertEqual(refresh_response.data["node_count"], 2)
+            self.assertEqual(refresh_response.data["synced_agent_ids"], [1])
