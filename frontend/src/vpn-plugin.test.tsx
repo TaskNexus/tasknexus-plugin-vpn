@@ -26,7 +26,7 @@ beforeAll(async () => {
       zh: { vpnSettings: vpnSettingsLocale.zh },
       en: { vpnSettings: vpnSettingsLocale.en },
     },
-    interpolation: { escapeValue: false },
+    interpolation: { escapeValue: false, prefix: '{', suffix: '}' },
   })
 })
 

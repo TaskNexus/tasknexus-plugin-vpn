@@ -110,6 +110,7 @@ class VpnRenderTests(TestCase):
         self.assertEqual(parsed["external-controller"], "127.0.0.1:24002")
         self.assertEqual(parsed["secret"], "controller-secret-value")
         self.assertEqual(parsed["mode"], "rule")
+        self.assertIs(parsed["tcp-concurrent"], True)
         self.assertEqual(parsed["profile"], {"store-selected": False})
         self.assertEqual([node["name"] for node in parsed["proxies"]], ["hk-01", "jp-01"])
 

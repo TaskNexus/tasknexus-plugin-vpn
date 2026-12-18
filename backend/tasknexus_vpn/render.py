@@ -82,6 +82,7 @@ def render_for_agent(
         "mode": "rule",
         "log-level": "warning",
         "ipv6": False,
+        "tcp-concurrent": True,
         "profile": {"store-selected": False},
         "proxies": ordered_nodes,
         "proxy-groups": [
