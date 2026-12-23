@@ -7,16 +7,19 @@ import {
   Button,
   EmptyState,
   Field,
-  FieldGroup,
   IconButton,
   Input,
-  Loading,
-  Panel,
   SaveBar,
+  SearchInput,
   SearchableSelect,
   SecretField,
+  SettingsQueryGuard,
+  SettingsSection,
+  StatusDot,
   Switch,
+  Tabs,
   Textarea,
+  Tooltip,
   errorMessage,
   pluginKeys,
   pluginsApi,
@@ -24,6 +27,7 @@ import {
   type BadgeTone,
   type PluginGeneralSettingsSectionProps,
   type SelectOption,
+  type TabItem,
 } from '@tasknexus/plugin-sdk'
 import {
   vpnApi,
@@ -44,6 +48,16 @@ import {
 } from './config'
 
 const PLUGIN_ID = 'vpn'
+
+type VpnSettingsTab = 'agents' | 'config'
+
+function createStableKeyGenerator(prefix: string) {
+  let sequence = 0
+  return () => {
+    sequence += 1
+    return `${prefix}-${sequence}`
+  }
+}
 
 function addPendingId(current: number[], targetId: number): number[] {
   return current.includes(targetId) ? current : [...current, targetId]
@@ -341,11 +355,28 @@ export function VpnSettingsSection({ onDirtyChange }: PluginGeneralSettingsSecti
     queryFn: vpnApi.nodes,
   })
 
+  const [activeTab, setActiveTab] = useState<VpnSettingsTab>('agents')
+  const [nodeSearch, setNodeSearch] = useState('')
   const [form, setForm] = useState<VpnGlobalConfigDraft>(() => normalizeVpnConfig({}))
   const [baseline, setBaseline] = useState<VpnGlobalConfigDraft>(() => normalizeVpnConfig({}))
   const [initialized, setInitialized] = useState(false)
   const [directDomainsText, setDirectDomainsText] = useState('')
   const syncedUpdatedAtRef = useRef(0)
+
+  const nextKeyRef = useRef<(() => string) | null>(null)
+  if (!nextKeyRef.current) {
+    nextKeyRef.current = createStableKeyGenerator('vpn-subscription')
+  }
+  const nextKey = nextKeyRef.current
+
+  const subscriptionKeysRef = useRef<string[]>([])
+  while (subscriptionKeysRef.current.length < form.subscriptions.length) {
+    subscriptionKeysRef.current.push(nextKey())
+  }
+  if (subscriptionKeysRef.current.length > form.subscriptions.length) {
+    subscriptionKeysRef.current.length = form.subscriptions.length
+  }
+
   const {
     updatingAgentIds,
     testingAgentIds,
@@ -357,9 +388,21 @@ export function VpnSettingsSection({ onDirtyChange }: PluginGeneralSettingsSecti
 
   const loadForm = (raw: unknown) => {
     const next = normalizeVpnConfig(raw)
+    subscriptionKeysRef.current = next.subscriptions.map(() => nextKey())
     setForm(next)
     setBaseline(next)
     setDirectDomainsText(next.direct_domains.join('\n'))
+  }
+
+  const resetForm = () => {
+    const restored: VpnGlobalConfigDraft = {
+      ...baseline,
+      subscriptions: baseline.subscriptions.map((item) => ({ ...item })),
+      direct_domains: [...baseline.direct_domains],
+    }
+    subscriptionKeysRef.current = restored.subscriptions.map(() => nextKey())
+    setForm(restored)
+    setDirectDomainsText(restored.direct_domains.join('\n'))
   }
 
   const dirty = initialized && JSON.stringify(form) !== JSON.stringify(baseline)
@@ -411,6 +454,16 @@ export function VpnSettingsSection({ onDirtyChange }: PluginGeneralSettingsSecti
     () => new Set(duplicateWarnings.map((warning) => warning.node)),
     [duplicateWarnings],
   )
+  const filteredNodes = useMemo(() => {
+    const keyword = nodeSearch.trim().toLowerCase()
+    if (!keyword) return nodes
+    return nodes.filter(
+      (node) =>
+        node.name.toLowerCase().includes(keyword) ||
+        node.type.toLowerCase().includes(keyword) ||
+        node.source.toLowerCase().includes(keyword),
+    )
+  }, [nodeSearch, nodes])
 
   const save = () => {
     const problem = validateVpnConfig(form)
@@ -421,13 +474,23 @@ export function VpnSettingsSection({ onDirtyChange }: PluginGeneralSettingsSecti
     saveMutation.mutate()
   }
 
-  if (configQuery.isPending) return <Loading className="py-12" />
-  if (configQuery.isError) {
-    return (
-      <Alert tone="error" title={t('loadFailed')}>
-        {errorMessage(configQuery.error)}
-      </Alert>
-    )
+  const addSubscription = () => {
+    subscriptionKeysRef.current.push(nextKey())
+    setForm((current) => ({
+      ...current,
+      subscriptions: [
+        ...current.subscriptions,
+        { name: '', url: '', savedMasked: false, refresh_hours: 12 },
+      ],
+    }))
+  }
+
+  const removeSubscription = (targetIndex: number) => {
+    subscriptionKeysRef.current.splice(targetIndex, 1)
+    setForm((current) => ({
+      ...current,
+      subscriptions: current.subscriptions.filter((_, position) => position !== targetIndex),
+    }))
   }
 
   const onlineCount = agents.filter((agent) => agent.online).length
@@ -435,325 +498,449 @@ export function VpnSettingsSection({ onDirtyChange }: PluginGeneralSettingsSecti
   const hasEnabledAgent = agents.some((agent) => agent.enabled)
   const savedVersion = (agentsQuery.data?.mihomo_version ?? baseline.mihomo_version).trim()
 
-  return (
-    <div className="flex flex-col gap-6">
-      <Panel className="flex flex-col gap-4 p-5">
-        <div className="flex flex-wrap items-start justify-between gap-3">
-          <div className="flex flex-col gap-1">
-            <div className="flex flex-wrap items-center gap-2.5">
-              <span className="text-text-primary system-md-semibold">{t('agents.title')}</span>
-              {agents.length > 0 && (
-                <Badge tone="gray" className="tabular-nums">
-                  {t('agents.summary', {
-                    online: onlineCount,
-                    total: agents.length,
-                    healthy: healthyCount,
-                  })}
-                </Badge>
-              )}
-            </div>
-            <span className="text-text-tertiary system-xs-regular">{t('agents.description')}</span>
-          </div>
-          <div className="flex items-center gap-2">
-            <Button
-              size="small"
-              loading={agentsQuery.isFetching && !agentsQuery.isPending}
-              onClick={() => void agentsQuery.refetch()}
-            >
-              <span className="icon-[ri--restart-line] size-3.5" />
-              {t('agents.refreshStatus')}
-            </Button>
-            <Button
-              size="small"
-              variant="secondary-accent"
-              loading={refreshMutation.isPending}
-              disabled={dirty}
-              onClick={() => refreshMutation.mutate()}
-            >
-              <span className="icon-[ri--refresh-line] size-3.5" />
-              {t('agents.refreshSub')}
-            </Button>
-          </div>
-        </div>
-
-        {hasEnabledAgent && !savedVersion && (
-          <Alert tone="warning" title={t('agents.missingVersionTitle')}>
-            <span className="system-xs-regular">{t('agents.missingVersionDescription')}</span>
-          </Alert>
-        )}
-
-        {duplicateWarnings.length > 0 && (
-          <Alert tone="warning" title={t('agents.duplicateNodeTitle')}>
-            <div className="flex flex-col gap-1">
-              {duplicateWarnings.map((warning) => (
-                <span key={warning.node} className="system-xs-regular">
-                  {t('agents.duplicateNodeItem', {
-                    node: warning.node,
-                    agents: warning.agentNames.join('、'),
-                  })}
-                </span>
-              ))}
-            </div>
-          </Alert>
-        )}
-
-        {agentsQuery.isPending ? (
-          <Loading className="py-8" />
-        ) : agentsQuery.isError ? (
-          <Alert tone="error" title={t('agents.loadFailed')}>
-            {errorMessage(agentsQuery.error)}
-          </Alert>
-        ) : agents.length === 0 ? (
-          <EmptyState
-            icon="icon-[ri--server-line]"
-            title={t('agents.empty')}
-            description={t('agents.emptyHint')}
-          />
-        ) : (
-          <div className="flex flex-col gap-3">
-            {agents.map((agent) => (
-              <VpnAgentCard
-                key={agent.id}
-                agent={agent}
-                nodes={nodes}
-                isDuplicate={
-                  agent.enabled && Boolean(agent.selected_node) && duplicateNodeSet.has(agent.selected_node)
-                }
-                isUpdating={updatingAgentIds.includes(agent.id)}
-                isTesting={testingAgentIds.includes(agent.id)}
-                isSyncing={syncingAgentIds.includes(agent.id)}
-                onUpdate={updateAgent}
-                onTestDelays={testDelays}
-                onSync={syncAgent}
-              />
-            ))}
-          </div>
-        )}
-      </Panel>
-
-      <Panel className="p-5">
-        <FieldGroup
-          title={t('config.globalTitle')}
-          description={t('config.globalDescription')}
-          action={
-            <Button
-              size="small"
-              variant="secondary-accent"
-              onClick={() =>
-                setForm((current) => ({
-                  ...current,
-                  subscriptions: [
-                    ...current.subscriptions,
-                    { name: '', url: '', savedMasked: false, refresh_hours: 12 },
-                  ],
-                }))
-              }
-            >
-              <span className="icon-[ri--add-line] size-3.5" />
-              {t('config.addSubscription')}
-            </Button>
-          }
-        >
-          <Field label={t('config.mihomoVersion')} hint={t('config.mihomoVersionHint')}>
-            <Input
-              className="tabular-nums"
-              value={form.mihomo_version}
-              placeholder={t('config.mihomoVersionPlaceholder')}
-              onChange={(event) =>
-                setForm((current) => ({ ...current, mihomo_version: event.target.value }))
-              }
-            />
-          </Field>
-
-          <Field
-            label={t('config.subscriptionsTitle')}
-            hint={t('config.subscriptionsDescription')}
+  const tabs: TabItem<VpnSettingsTab>[] = [
+    {
+      value: 'agents',
+      label: t('tabs.agents'),
+      icon: 'icon-[ri--server-line]',
+      badge:
+        agents.length > 0 ? (
+          <Badge
+            tone={healthyCount === agents.length ? 'green' : onlineCount > 0 ? 'accent' : 'gray'}
+            size="small"
+            className="tabular-nums"
           >
-            <div className="flex flex-col gap-3">
-              {form.subscriptions.map((subscription, index) => (
-                <div
-                  key={index}
-                  className="grid grid-cols-1 items-end gap-3 rounded-lg bg-background-section p-3 md:grid-cols-[1fr_2fr_140px_auto]"
-                >
-                  <Field label={t('config.subscriptionName')} required>
-                    <Input
-                      value={subscription.name}
-                      placeholder={t('config.subscriptionNamePlaceholder')}
-                      onChange={(event) =>
-                        setForm((current) => ({
-                          ...current,
-                          subscriptions: current.subscriptions.map((item, position) =>
-                            position === index ? { ...item, name: event.target.value } : item,
-                          ),
-                        }))
-                      }
-                    />
-                  </Field>
-                  <SecretField
-                    label={t('config.subscriptionUrl')}
-                    value={subscription.url}
-                    masked={subscription.savedMasked ? SECRET_MASK : undefined}
-                    onChange={(url) =>
-                      setForm((current) => ({
-                        ...current,
-                        subscriptions: current.subscriptions.map((item, position) =>
-                          position === index ? { ...item, url } : item,
-                        ),
-                      }))
-                    }
-                  />
-                  <Field label={t('config.refreshHours')}>
-                    <Input
-                      className="tabular-nums"
-                      type="number"
-                      min={1}
-                      max={168}
-                      value={String(subscription.refresh_hours)}
-                      onChange={(event) => {
-                        const parsed = Number.parseInt(event.target.value, 10)
-                        setForm((current) => ({
-                          ...current,
-                          subscriptions: current.subscriptions.map((item, position) =>
-                            position === index
-                              ? { ...item, refresh_hours: Number.isFinite(parsed) ? parsed : 12 }
-                              : item,
-                          ),
-                        }))
-                      }}
-                    />
-                  </Field>
-                  <IconButton
-                    variant="destructive"
-                    icon="icon-[ri--delete-bin-line]"
-                    label={t('config.remove')}
-                    onClick={() =>
-                      setForm((current) => ({
-                        ...current,
-                        subscriptions: current.subscriptions.filter((_, position) => position !== index),
-                      }))
-                    }
-                  />
-                </div>
-              ))}
-            </div>
-          </Field>
+            <span className="inline-flex items-center gap-1">
+              <StatusDot
+                tone={
+                  healthyCount === agents.length
+                    ? 'success'
+                    : onlineCount > 0
+                      ? 'warning'
+                      : 'disabled'
+                }
+                size="sm"
+              />
+              {t('tabs.agentsBadge', {
+                online: onlineCount,
+                total: agents.length,
+                healthy: healthyCount,
+              })}
+            </span>
+          </Badge>
+        ) : undefined,
+    },
+    {
+      value: 'config',
+      label: t('tabs.config'),
+      icon: 'icon-[ri--settings-3-line]',
+      badge: dirty ? (
+        <span className="size-1.5 rounded-full bg-state-warning-solid" />
+      ) : nodes.length > 0 ? (
+        <span className="rounded-full bg-background-section px-1.5 py-0.5 text-text-tertiary tabular-nums system-2xs-medium">
+          {nodes.length}
+        </span>
+      ) : undefined,
+    },
+  ]
 
-          <Field
-            label={t('config.manualTitle')}
-            hint={
-              form.hasSavedManualProxies && !form.clearManualProxies
-                ? t('config.manualSavedHint')
-                : t('config.manualHint')
+  return (
+    <SettingsQueryGuard
+      isLoading={configQuery.isPending}
+      isError={configQuery.isError}
+      error={configQuery.error}
+      errorTitle={t('loadFailed')}
+      onRetry={() => void configQuery.refetch()}
+    >
+      <div className="flex flex-col">
+        <Tabs value={activeTab} onChange={setActiveTab} items={tabs} className="mb-5" />
+
+        {activeTab === 'agents' && (
+          <SettingsSection
+            icon="icon-[ri--shield-keyhole-line]"
+            iconTone={healthyCount > 0 ? 'green' : 'accent'}
+            title={t('agents.title')}
+            description={t('agents.description')}
+            badge={
+              <div className="flex flex-wrap items-center gap-1.5">
+                <Badge tone="green" size="small">
+                  {t('agents.instantBadge')}
+                </Badge>
+                {agents.length > 0 && (
+                  <Badge tone="gray" size="small" className="tabular-nums">
+                    {t('agents.summary', {
+                      online: onlineCount,
+                      total: agents.length,
+                      healthy: healthyCount,
+                    })}
+                  </Badge>
+                )}
+              </div>
             }
-            action={
-              form.hasSavedManualProxies && !form.clearManualProxies ? (
+            actions={
+              <>
                 <Button
                   size="small"
-                  variant="ghost"
-                  onClick={() =>
-                    setForm((current) => ({
-                      ...current,
-                      manual_proxies: '',
-                      clearManualProxies: true,
-                    }))
-                  }
+                  loading={agentsQuery.isFetching && !agentsQuery.isPending}
+                  onClick={() => void agentsQuery.refetch()}
                 >
-                  {t('config.clearManual')}
+                  <span className="icon-[ri--restart-line] size-3.5" />
+                  {t('agents.refreshStatus')}
                 </Button>
-              ) : undefined
+                <Tooltip content={t('agents.refreshSubDirtyHint')} disabled={!dirty}>
+                  <span className="inline-flex">
+                    <Button
+                      size="small"
+                      variant="secondary-accent"
+                      loading={refreshMutation.isPending}
+                      disabled={dirty}
+                      onClick={() => refreshMutation.mutate()}
+                    >
+                      <span className="icon-[ri--refresh-line] size-3.5" />
+                      {t('agents.refreshSub')}
+                    </Button>
+                  </span>
+                </Tooltip>
+              </>
             }
           >
-            <Textarea
-              mono
-              rows={8}
-              value={form.manual_proxies}
-              placeholder="- name: hk-01&#10;  type: trojan&#10;  server: example.com&#10;  port: 443&#10;  password: ***"
-              onChange={(event) =>
-                setForm((current) => ({
-                  ...current,
-                  manual_proxies: event.target.value,
-                  clearManualProxies: false,
-                }))
+            {hasEnabledAgent && !savedVersion && (
+              <Alert
+                tone="warning"
+                title={t('agents.missingVersionTitle')}
+                action={
+                  <Button size="small" variant="secondary" onClick={() => setActiveTab('config')}>
+                    {t('agents.goToConfig')}
+                  </Button>
+                }
+              >
+                <span className="system-xs-regular">{t('agents.missingVersionDescription')}</span>
+              </Alert>
+            )}
+
+            {duplicateWarnings.length > 0 && (
+              <Alert tone="warning" title={t('agents.duplicateNodeTitle')}>
+                <div className="flex flex-col gap-1">
+                  {duplicateWarnings.map((warning) => (
+                    <span key={warning.node} className="system-xs-regular">
+                      {t('agents.duplicateNodeItem', {
+                        node: warning.node,
+                        agents: warning.agentNames.join('、'),
+                      })}
+                    </span>
+                  ))}
+                </div>
+              </Alert>
+            )}
+
+            <SettingsQueryGuard
+              isLoading={agentsQuery.isPending}
+              isError={agentsQuery.isError}
+              error={agentsQuery.error}
+              errorTitle={t('agents.loadFailed')}
+              onRetry={() => void agentsQuery.refetch()}
+            >
+              {agents.length === 0 ? (
+                <EmptyState
+                  icon="icon-[ri--server-line]"
+                  title={t('agents.empty')}
+                  description={t('agents.emptyHint')}
+                />
+              ) : (
+                <div className="flex flex-col gap-3">
+                  {agents.map((agent) => (
+                    <VpnAgentCard
+                      key={agent.id}
+                      agent={agent}
+                      nodes={nodes}
+                      isDuplicate={
+                        agent.enabled &&
+                        Boolean(agent.selected_node) &&
+                        duplicateNodeSet.has(agent.selected_node)
+                      }
+                      isUpdating={updatingAgentIds.includes(agent.id)}
+                      isTesting={testingAgentIds.includes(agent.id)}
+                      isSyncing={syncingAgentIds.includes(agent.id)}
+                      onUpdate={updateAgent}
+                      onTestDelays={testDelays}
+                      onSync={syncAgent}
+                    />
+                  ))}
+                </div>
+              )}
+            </SettingsQueryGuard>
+          </SettingsSection>
+        )}
+
+        {activeTab === 'config' && (
+          <div className="flex flex-col gap-5">
+            <SettingsSection
+              icon="icon-[ri--rss-line]"
+              iconTone="accent"
+              title={t('config.globalTitle')}
+              description={t('config.globalDescription')}
+              actions={
+                <Button size="small" variant="secondary-accent" onClick={addSubscription}>
+                  <span className="icon-[ri--add-line] size-3.5" />
+                  {t('config.addSubscription')}
+                </Button>
               }
-            />
-          </Field>
+            >
+              <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+                <Field label={t('config.mihomoVersion')} hint={t('config.mihomoVersionHint')}>
+                  <Input
+                    className="tabular-nums"
+                    value={form.mihomo_version}
+                    placeholder={t('config.mihomoVersionPlaceholder')}
+                    onChange={(event) =>
+                      setForm((current) => ({ ...current, mihomo_version: event.target.value }))
+                    }
+                  />
+                </Field>
 
-          <Field label={t('config.directDomainsTitle')} hint={t('config.directDomainsHint')}>
-            <Textarea
-              rows={4}
-              value={directDomainsText}
-              placeholder={'npmmirror.com\npypi.tuna.tsinghua.edu.cn'}
-              onChange={(event) => {
-                const rawText = event.target.value
-                setDirectDomainsText(rawText)
-                setForm((current) => ({
-                  ...current,
-                  direct_domains: rawText
-                    .split('\n')
-                    .map((line) => line.trim())
-                    .filter(Boolean),
-                }))
-              }}
-            />
-          </Field>
+                <Field label={t('config.healthCheckUrl')} hint={t('config.healthCheckUrlHint')}>
+                  <Input
+                    value={form.health_check_url}
+                    placeholder={DEFAULT_HEALTH_CHECK_URL}
+                    onChange={(event) =>
+                      setForm((current) => ({ ...current, health_check_url: event.target.value }))
+                    }
+                  />
+                </Field>
+              </div>
 
-          <Field label={t('config.healthCheckUrl')} hint={t('config.healthCheckUrlHint')}>
-            <Input
-              value={form.health_check_url}
-              placeholder={DEFAULT_HEALTH_CHECK_URL}
-              onChange={(event) =>
-                setForm((current) => ({ ...current, health_check_url: event.target.value }))
+              <Field
+                label={t('config.subscriptionsTitle')}
+                hint={t('config.subscriptionsDescription')}
+              >
+                {form.subscriptions.length === 0 ? (
+                  <div className="rounded-lg border border-dashed border-divider-deep">
+                    <EmptyState
+                      icon="icon-[ri--rss-line]"
+                      title={t('config.subscriptionsEmpty')}
+                      description={t('config.subscriptionsEmptyHint')}
+                    />
+                  </div>
+                ) : (
+                  <div className="flex flex-col gap-3">
+                    {form.subscriptions.map((subscription, subscriptionIndex) => (
+                      <div
+                        key={subscriptionKeysRef.current[subscriptionIndex]}
+                        className="grid grid-cols-1 items-end gap-3 rounded-lg border-[0.5px] border-components-panel-border bg-background-section p-3 md:grid-cols-[1fr_2fr_140px_auto]"
+                      >
+                        <Field label={t('config.subscriptionName')} required>
+                          <Input
+                            value={subscription.name}
+                            placeholder={t('config.subscriptionNamePlaceholder')}
+                            onChange={(event) =>
+                              setForm((current) => ({
+                                ...current,
+                                subscriptions: current.subscriptions.map((item, position) =>
+                                  position === subscriptionIndex
+                                    ? { ...item, name: event.target.value }
+                                    : item,
+                                ),
+                              }))
+                            }
+                          />
+                        </Field>
+                        <SecretField
+                          label={t('config.subscriptionUrl')}
+                          value={subscription.url}
+                          masked={subscription.savedMasked ? SECRET_MASK : undefined}
+                          onChange={(url) =>
+                            setForm((current) => ({
+                              ...current,
+                              subscriptions: current.subscriptions.map((item, position) =>
+                                position === subscriptionIndex ? { ...item, url } : item,
+                              ),
+                            }))
+                          }
+                        />
+                        <Field label={t('config.refreshHours')}>
+                          <Input
+                            className="tabular-nums"
+                            type="number"
+                            min={1}
+                            max={168}
+                            value={String(subscription.refresh_hours)}
+                            onChange={(event) => {
+                              const parsed = Number.parseInt(event.target.value, 10)
+                              setForm((current) => ({
+                                ...current,
+                                subscriptions: current.subscriptions.map((item, position) =>
+                                  position === subscriptionIndex
+                                    ? {
+                                        ...item,
+                                        refresh_hours: Number.isFinite(parsed) ? parsed : 12,
+                                      }
+                                    : item,
+                                ),
+                              }))
+                            }}
+                          />
+                        </Field>
+                        <IconButton
+                          variant="destructive"
+                          icon="icon-[ri--delete-bin-line]"
+                          label={t('config.remove')}
+                          onClick={() => removeSubscription(subscriptionIndex)}
+                        />
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </Field>
+            </SettingsSection>
+
+            <SettingsSection
+              icon="icon-[ri--code-box-line]"
+              iconTone="neutral"
+              title={t('config.routingTitle')}
+              description={t('config.routingDescription')}
+            >
+              <Field
+                label={t('config.manualTitle')}
+                hint={
+                  form.hasSavedManualProxies && !form.clearManualProxies
+                    ? t('config.manualSavedHint')
+                    : t('config.manualHint')
+                }
+                action={
+                  form.hasSavedManualProxies && !form.clearManualProxies ? (
+                    <Button
+                      size="small"
+                      variant="ghost"
+                      onClick={() =>
+                        setForm((current) => ({
+                          ...current,
+                          manual_proxies: '',
+                          clearManualProxies: true,
+                        }))
+                      }
+                    >
+                      {t('config.clearManual')}
+                    </Button>
+                  ) : undefined
+                }
+              >
+                <Textarea
+                  mono
+                  rows={8}
+                  value={form.manual_proxies}
+                  placeholder="- name: hk-01&#10;  type: trojan&#10;  server: example.com&#10;  port: 443&#10;  password: ***"
+                  onChange={(event) =>
+                    setForm((current) => ({
+                      ...current,
+                      manual_proxies: event.target.value,
+                      clearManualProxies: false,
+                    }))
+                  }
+                />
+              </Field>
+
+              <Field label={t('config.directDomainsTitle')} hint={t('config.directDomainsHint')}>
+                <Textarea
+                  rows={4}
+                  value={directDomainsText}
+                  placeholder={'npmmirror.com\npypi.tuna.tsinghua.edu.cn'}
+                  onChange={(event) => {
+                    const rawText = event.target.value
+                    setDirectDomainsText(rawText)
+                    setForm((current) => ({
+                      ...current,
+                      direct_domains: rawText
+                        .split('\n')
+                        .map((line) => line.trim())
+                        .filter(Boolean),
+                    }))
+                  }}
+                />
+              </Field>
+            </SettingsSection>
+
+            <SettingsSection
+              icon="icon-[ri--global-line]"
+              iconTone="neutral"
+              title={t('nodes.title')}
+              description={t('nodes.description')}
+              badge={
+                <Badge tone="gray" className="tabular-nums">
+                  {nodeSearch.trim()
+                    ? t('nodes.filteredCount', {
+                        filtered: filteredNodes.length,
+                        total: nodes.length,
+                      })
+                    : t('nodes.count', { count: nodes.length })}
+                </Badge>
               }
+              actions={
+                nodes.length > 0 ? (
+                  <SearchInput
+                    value={nodeSearch}
+                    onChange={setNodeSearch}
+                    placeholder={t('nodes.searchPlaceholder')}
+                    wrapperClassName="w-60"
+                  />
+                ) : undefined
+              }
+            >
+              {nodes.length === 0 ? (
+                <EmptyState
+                  icon="icon-[ri--global-line]"
+                  title={t('nodes.empty')}
+                  description={t('nodes.emptyHint')}
+                />
+              ) : filteredNodes.length === 0 ? (
+                <EmptyState
+                  icon="icon-[ri--search-line]"
+                  title={t('nodes.noMatch')}
+                  description={t('nodes.noMatchHint')}
+                />
+              ) : (
+                <div className="max-h-80 overflow-x-auto overflow-y-auto rounded-lg border-[0.5px] border-divider-regular">
+                  <table className="w-full border-collapse text-left">
+                    <thead className="sticky top-0 z-10 bg-background-section">
+                      <tr className="border-b-[0.5px] border-divider-regular text-text-tertiary system-xs-medium">
+                        <th className="px-3 py-2">{t('nodes.name')}</th>
+                        <th className="px-3 py-2">{t('nodes.type')}</th>
+                        <th className="px-3 py-2">{t('nodes.source')}</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {filteredNodes.map((node) => (
+                        <tr
+                          key={node.name}
+                          className="border-b-[0.5px] border-divider-subtle last:border-b-0"
+                        >
+                          <td className="px-3 py-2 text-text-primary system-sm-regular">
+                            {node.name}
+                          </td>
+                          <td className="px-3 py-2 text-text-secondary system-xs-regular">
+                            {node.type || '-'}
+                          </td>
+                          <td className="px-3 py-2 text-text-tertiary system-xs-regular">
+                            {node.source || '-'}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </SettingsSection>
+
+            <SaveBar
+              dirty={dirty}
+              loading={saveMutation.isPending}
+              label={t('save')}
+              resetLabel={t('reset')}
+              onSave={save}
+              onReset={resetForm}
             />
-          </Field>
-        </FieldGroup>
-      </Panel>
-
-      <Panel className="flex flex-col gap-3 p-5">
-        <div className="flex items-center justify-between gap-3">
-          <div className="flex flex-col gap-0.5">
-            <span className="text-text-primary system-md-semibold">{t('nodes.title')}</span>
-            <span className="text-text-tertiary system-xs-regular">{t('nodes.description')}</span>
-          </div>
-          <Badge tone="gray" className="tabular-nums">
-            {t('nodes.count', { count: nodes.length })}
-          </Badge>
-        </div>
-
-        {nodes.length === 0 ? (
-          <EmptyState
-            icon="icon-[ri--global-line]"
-            title={t('nodes.empty')}
-            description={t('nodes.emptyHint')}
-          />
-        ) : (
-          <div className="overflow-x-auto rounded-lg border-[0.5px] border-divider-regular">
-            <table className="w-full border-collapse text-left">
-              <thead>
-                <tr className="border-b-[0.5px] border-divider-regular bg-background-section text-text-tertiary system-xs-medium">
-                  <th className="px-3 py-2">{t('nodes.name')}</th>
-                  <th className="px-3 py-2">{t('nodes.type')}</th>
-                  <th className="px-3 py-2">{t('nodes.source')}</th>
-                </tr>
-              </thead>
-              <tbody>
-                {nodes.map((node) => (
-                  <tr
-                    key={node.name}
-                    className="border-b-[0.5px] border-divider-subtle last:border-b-0"
-                  >
-                    <td className="px-3 py-2 text-text-primary system-sm-regular">{node.name}</td>
-                    <td className="px-3 py-2 text-text-secondary system-xs-regular">{node.type || '-'}</td>
-                    <td className="px-3 py-2 text-text-tertiary system-xs-regular">{node.source || '-'}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
           </div>
         )}
-      </Panel>
-
-      <SaveBar dirty={dirty} loading={saveMutation.isPending} label={t('save')} onSave={save} />
-    </div>
+      </div>
+    </SettingsQueryGuard>
   )
 }

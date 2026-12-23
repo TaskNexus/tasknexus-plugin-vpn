@@ -182,6 +182,73 @@ describe('VpnSettingsSection', () => {
     })
   })
 
+  it('switches to global subscriptions tab, filters nodes, and resets dirty edits', async () => {
+    vi.mocked(pluginsApi.getGlobalConfig).mockResolvedValue({
+      plugin_id: 'vpn',
+      config: {
+        mihomo_version: '1.19.0',
+        subscriptions: [],
+        manual_proxies: '',
+        direct_domains: ['npmmirror.com'],
+        health_check_url: 'https://www.gstatic.com/generate_204',
+        agents: {},
+      },
+      updated_at: null,
+    } as any)
+
+    vi.mocked(http.get).mockImplementation(async (url: string) => {
+      if (url === '/api/vpn/agents/') {
+        return { data: { mihomo_version: '1.19.0', agents: [], duplicate_node_warnings: [] } } as any
+      }
+      if (url === '/api/vpn/nodes/') {
+        return {
+          data: {
+            nodes: [
+              { name: 'hk-01', type: 'trojan', source: 'primary', delay_ms: null },
+              { name: 'jp-02', type: 'vless', source: 'backup', delay_ms: null },
+            ],
+          },
+        } as any
+      }
+      throw new Error(`未预期的请求地址：${url}`)
+    })
+
+    const onDirtyChange = vi.fn()
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    render(
+      <QueryClientProvider client={queryClient}>
+        <I18nextProvider i18n={i18n}>
+          <VpnSettingsSection onDirtyChange={onDirtyChange} />
+        </I18nextProvider>
+      </QueryClientProvider>,
+    )
+
+    const configTab = await screen.findByRole('tab', { name: /全局订阅配置/ })
+    fireEvent.click(configTab)
+
+    expect(screen.getByText('还没有配置订阅')).toBeTruthy()
+    expect(screen.getByText('hk-01')).toBeTruthy()
+    expect(screen.getByText('jp-02')).toBeTruthy()
+
+    fireEvent.change(screen.getByPlaceholderText('筛选节点名称、协议或来源...'), {
+      target: { value: 'jp' },
+    })
+    expect(screen.queryByText('hk-01')).toBeNull()
+    expect(screen.getByText('jp-02')).toBeTruthy()
+
+    const versionInput = screen.getByPlaceholderText('例如：1.19.0') as HTMLInputElement
+    fireEvent.change(versionInput, { target: { value: '1.19.1' } })
+    await waitFor(() => {
+      expect(onDirtyChange).toHaveBeenCalledWith(true)
+    })
+
+    fireEvent.click(screen.getByRole('button', { name: '放弃更改' }))
+    expect(versionInput.value).toBe('1.19.0')
+    await waitFor(() => {
+      expect(onDirtyChange).toHaveBeenCalledWith(false)
+    })
+  })
+
   it('renders only target agent in VpnAgentDetailPanel and updates via patch', async () => {
     const agentsResponse = {
       mihomo_version: '1.19.0',
