@@ -799,6 +799,7 @@ export function VpnSettingsSection({ onDirtyChange }: PluginGeneralSettingsSecti
               title={t('config.routingTitle')}
               description={t('config.routingDescription')}
             >
+              <div className="grid grid-cols-1 gap-4 xl:grid-cols-2">
               <Field
                 label={t('config.manualTitle')}
                 hint={
@@ -857,6 +858,7 @@ export function VpnSettingsSection({ onDirtyChange }: PluginGeneralSettingsSecti
                   }}
                 />
               </Field>
+              </div>
             </SettingsSection>
 
             <SettingsSection
