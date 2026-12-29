@@ -1875,13 +1875,14 @@ dependencies = [
 
 [[package]]
 name = "tasknexus-plugin-vpn"
-version = "0.4.2"
+version = "0.4.4"
 dependencies = [
  "axum",
  "base64 0.22.1",
  "chrono",
  "dashmap",
  "hex",
+ "percent-encoding",
  "rand 0.8.8",
  "reqwest",
  "serde",
@@ -1894,6 +1895,7 @@ dependencies = [
  "tower-http",
  "tracing",
  "tracing-subscriber",
+ "url",
 ]
 
 [[package]]

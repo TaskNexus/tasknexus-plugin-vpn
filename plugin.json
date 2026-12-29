@@ -1,7 +1,7 @@
 {
   "id": "vpn",
   "name": "VPN 出口",
-  "version": "0.4.3",
+  "version": "0.4.4",
   "description": "为 TaskNexus Agent 提供本机 VPN 出口",
   "author": "TaskNexus",
   "homepage": "https://github.com/TaskNexus/tasknexus-plugin-vpn",
@@ -28,9 +28,40 @@
     ]
   },
   "runtime": "http_worker",
+  "permissions": {
+    "vpn.manage": "MAINTAINER"
+  },
+  "permission_groups": [
+    {
+      "key": "vpn",
+      "label_zh": "VPN 出口",
+      "label_en": "VPN Egress",
+      "permissions": [
+        {
+          "key": "vpn.manage",
+          "default_role": "MAINTAINER",
+          "label_zh": "管理 Agent VPN 出口配置、节点订阅、延迟测速与下发同步",
+          "label_en": "Manage Agent VPN egress configuration, subscriptions, latency tests, and sync"
+        }
+      ]
+    }
+  ],
   "services": [
-    "vpn.egress",
-    "agent.module_provider.vpn"
+    {
+      "name": "vpn.egress",
+      "methods": [
+        "status",
+        "proxy_env"
+      ]
+    },
+    {
+      "name": "agent.module_provider.vpn",
+      "methods": [
+        "get_module_catalog",
+        "get_module_specs",
+        "set_module_version"
+      ]
+    }
   ],
   "api_mounts": [
     "/api/vpn"

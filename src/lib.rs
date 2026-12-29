@@ -1,68 +1,92 @@
+pub mod auth;
+pub mod config;
+pub mod host_rpc;
+pub mod render;
+pub mod subscription;
+
 use std::collections::{BTreeMap, HashSet};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use axum::{
     Json, Router,
+    body::Bytes,
     extract::{Path, Query, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, patch, post},
 };
-use base64::Engine as _;
-use base64::engine::general_purpose::{STANDARD as BASE64_STANDARD, URL_SAFE, URL_SAFE_NO_PAD};
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use dashmap::DashMap;
-use rand::{Rng, RngCore};
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::{PgPool, Row};
 use tower::Layer;
 use tower_http::cors::CorsLayer;
 use tower_http::normalize_path::{NormalizePath, NormalizePathLayer};
+use tracing::warn;
+use url::Url;
+
+use crate::auth::{authenticate_admin_request, verify_internal_token};
+use crate::config::{
+    AgentConfigPatch, StoredAgentEntry, extract_agent_secrets, extract_decrypted_manual_proxies,
+    extract_decrypted_subscription_urls, extract_global_config, load_config_and_decrypted_secrets,
+    load_site_url, normalize_global_config, serialize_global_config, update_agent_config,
+    update_mihomo_version,
+};
+use crate::host_rpc::{
+    invoke_agent_module_action, sync_enabled_agents, trigger_agent_module_sync,
+    trigger_agent_module_sync_strict,
+};
+use crate::render::{PROXY_GROUP_NAME, render_for_agent};
+use crate::subscription::{
+    CachedNodeMetadata, CachedNodes, clear_node_metadata, get_nodes, load_cached_node_metadata,
+    sanitize_error,
+};
+
+pub use crate::render::render_for_agent as render_mihomo_config_for_agent;
+pub use crate::subscription::{
+    deduplicate_and_limit_nodes, parse_manual_proxies_yaml, parse_subscription_payload,
+    sanitize_node, sanitize_nodes,
+};
 
 pub const MODULE_PROVIDER_SERVICE: &str = "agent.module_provider.vpn";
 pub const EGRESS_SERVICE: &str = "vpn.egress";
+pub const PLUGIN_ID: &str = "vpn";
+pub const MIHOMO_MODULE_ID: &str = "vpn.mihomo";
 
-const PLUGIN_ID: &str = "vpn";
-const MIHOMO_MODULE_ID: &str = "vpn.mihomo";
-const SUBSCRIPTION_SECRET_PREFIX: &str = "subscription_url:";
-const MANUAL_PROXIES_SECRET: &str = "manual_proxies";
-const AGENT_PROXY_PASSWORD_PREFIX: &str = "agent_proxy_password_";
-const AGENT_CONTROLLER_SECRET_PREFIX: &str = "agent_controller_secret_";
-const DEFAULT_HEALTH_CHECK_URL: &str = "https://www.gstatic.com/generate_204";
-const PORT_RANGE_START: u16 = 20000;
-const PORT_RANGE_END: u16 = 49999;
-const MAX_TOTAL_NODES: usize = 500;
-const SUBSCRIPTION_USER_AGENT: &str = "clash.meta";
+const DEFAULT_DELAY_TEST_TIMEOUT_MS: i64 = 5000;
+const MIN_DELAY_TEST_TIMEOUT_MS: i64 = 1000;
+const MAX_DELAY_TEST_TIMEOUT_MS: i64 = 30000;
+const MIN_ACTION_TIMEOUT_SECONDS: u64 = 20;
+const MAX_ACTION_TIMEOUT_SECONDS: u64 = 120;
+const DELAYS_TTL_SECONDS: i64 = 3600;
 
-const RESERVED_NODE_NAMES: &[&str] = &[
-    "DIRECT",
-    "REJECT",
-    "REJECT-DROP",
-    "PASS",
-    "COMPATIBLE",
-    "GLOBAL",
-    "TASKNEXUS",
+const DEFAULT_NO_PROXY: &[&str] = &[
+    "127.0.0.1",
+    "localhost",
+    "::1",
+    "10.0.0.0/8",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
 ];
 
-const SUPPORTED_PROXY_TYPES: &[&str] = &[
-    "ss",
-    "ssr",
-    "vmess",
-    "vless",
-    "trojan",
-    "snell",
-    "http",
-    "socks5",
-    "hysteria",
-    "hysteria2",
-    "tuic",
-    "wireguard",
-    "anytls",
-    "ssh",
+const MIHOMO_ENTRY: &[&str] = &[
+    "mihomo",
+    "-d",
+    "{{DATA_DIR}}",
+    "-f",
+    "{{CONFIG_DIR}}/config.yaml",
 ];
+
+const RFC3986_UNRESERVED_ESCAPE_SET: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'.')
+    .remove(b'_')
+    .remove(b'~');
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -92,7 +116,7 @@ pub struct VpnAgentConfig {
     pub controller_port: u16,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct VpnNodeEntry {
     pub name: String,
     #[serde(rename = "type")]
@@ -102,61 +126,40 @@ pub struct VpnNodeEntry {
 }
 
 #[derive(Debug, Clone)]
-struct StoredAgentEntry {
-    enabled: bool,
-    selected_node: String,
-    inject_for_tasks: bool,
-    proxy_port: Option<u16>,
-    controller_port: Option<u16>,
-}
-
-impl Default for StoredAgentEntry {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            selected_node: String::new(),
-            inject_for_tasks: false,
-            proxy_port: None,
-            controller_port: None,
-        }
-    }
+pub struct ClientAgentRow {
+    pub id: i64,
+    pub name: String,
+    pub status: String,
+    pub os: String,
+    pub arch: String,
+    pub features: Vec<String>,
+    pub modules_state: Vec<Value>,
 }
 
 #[derive(Debug, Clone)]
-struct SubscriptionEntry {
-    name: String,
-    refresh_hours: i64,
-}
-
-#[derive(Debug, Clone)]
-struct VpnGlobalConfig {
-    mihomo_version: String,
-    subscriptions: Vec<SubscriptionEntry>,
-    direct_domains: Vec<String>,
-    health_check_url: String,
-    agents: BTreeMap<String, StoredAgentEntry>,
-}
-
-#[derive(Debug, Clone)]
-struct ClientAgentRow {
-    id: i64,
-    name: String,
-    status: String,
-    os: String,
-    arch: String,
-    features: Vec<String>,
-    modules_state: Vec<Value>,
+struct CachedDelays {
+    delays: BTreeMap<String, Option<i64>>,
+    expires_at: DateTime<Utc>,
 }
 
 pub struct VpnPluginState {
     pub pool: Option<PgPool>,
     pub host_url: String,
+    pub internal_token: String,
     pub data_dir: Option<PathBuf>,
+    pub site_url: Option<String>,
     pub mihomo_version: tokio::sync::RwLock<String>,
     pub agents: DashMap<String, VpnAgentConfig>,
     pub nodes: DashMap<String, VpnNodeEntry>,
-    node_cache: tokio::sync::RwLock<Vec<VpnNodeEntry>>,
-    agent_delays: DashMap<i64, BTreeMap<String, Option<i64>>>,
+    pub memory_config: tokio::sync::RwLock<Value>,
+    pub memory_secrets: tokio::sync::RwLock<Value>,
+    pub memory_write_lock: tokio::sync::Mutex<()>,
+    pub memory_client_agents: DashMap<i64, ClientAgentRow>,
+    pub node_cache: tokio::sync::RwLock<Option<CachedNodeMetadata>>,
+    pub subscription_fresh_cache: DashMap<String, CachedNodes>,
+    pub subscription_fallback_cache: DashMap<String, CachedNodes>,
+    agent_delays: DashMap<i64, CachedDelays>,
+    pub refresh_lock: tokio::sync::Mutex<()>,
     pub http_client: reqwest::Client,
 }
 
@@ -170,24 +173,63 @@ impl VpnPluginState {
     pub fn new(data_dir: Option<PathBuf>) -> Self {
         let host_url = std::env::var("TASKNEXUS_HOST_URL")
             .unwrap_or_else(|_| "http://127.0.0.1:8080".to_string());
-        Self::with_pg(None, host_url, data_dir)
+        let internal_token = std::env::var("PLUGIN_INTERNAL_TOKEN").unwrap_or_default();
+        Self::with_pg_and_token(None, host_url, data_dir, internal_token)
     }
 
     pub fn with_pg(pool: Option<PgPool>, host_url: String, data_dir: Option<PathBuf>) -> Self {
+        let internal_token = std::env::var("PLUGIN_INTERNAL_TOKEN").unwrap_or_default();
+        Self::with_pg_and_token(pool, host_url, data_dir, internal_token)
+    }
+
+    pub fn with_pg_and_token(
+        pool: Option<PgPool>,
+        host_url: String,
+        data_dir: Option<PathBuf>,
+        internal_token: String,
+    ) -> Self {
         Self {
             pool,
             host_url: host_url.trim_end_matches('/').to_string(),
+            internal_token,
             data_dir,
-            mihomo_version: tokio::sync::RwLock::new("1.19.1".to_string()),
+            site_url: None,
+            mihomo_version: tokio::sync::RwLock::new(String::new()),
             agents: DashMap::new(),
             nodes: DashMap::new(),
-            node_cache: tokio::sync::RwLock::new(Vec::new()),
+            memory_config: tokio::sync::RwLock::new(json!({})),
+            memory_secrets: tokio::sync::RwLock::new(json!({})),
+            memory_write_lock: tokio::sync::Mutex::new(()),
+            memory_client_agents: DashMap::new(),
+            node_cache: tokio::sync::RwLock::new(None),
+            subscription_fresh_cache: DashMap::new(),
+            subscription_fallback_cache: DashMap::new(),
             agent_delays: DashMap::new(),
+            refresh_lock: tokio::sync::Mutex::new(()),
             http_client: reqwest::Client::builder()
                 .timeout(Duration::from_secs(10))
                 .build()
-                .unwrap_or_default(),
+                .expect("初始化 VPN 插件 HTTP 客户端失败"),
         }
+    }
+
+    pub fn get_agent_delays(&self, agent_id: i64) -> BTreeMap<String, Option<i64>> {
+        if let Some(entry) = self.agent_delays.get(&agent_id)
+            && Utc::now() < entry.expires_at
+        {
+            return entry.delays.clone();
+        }
+        BTreeMap::new()
+    }
+
+    pub fn set_agent_delays(&self, agent_id: i64, delays: BTreeMap<String, Option<i64>>) {
+        self.agent_delays.insert(
+            agent_id,
+            CachedDelays {
+                delays,
+                expires_at: Utc::now() + ChronoDuration::seconds(DELAYS_TTL_SECONDS),
+            },
+        );
     }
 }
 
@@ -215,7 +257,8 @@ pub fn validate_egress_profile(profile: &VpnEgressProfile) -> Result<(), String>
     if profile.name.trim().is_empty() {
         return Err("VPN 出口配置名称不能为空".to_string());
     }
-    if profile.endpoint_host.trim().is_empty() || profile.endpoint_host.contains(char::is_whitespace)
+    if profile.endpoint_host.trim().is_empty()
+        || profile.endpoint_host.contains(char::is_whitespace)
     {
         return Err("VPN 出口主机地址非法".to_string());
     }
@@ -235,26 +278,85 @@ pub fn validate_egress_profile(profile: &VpnEgressProfile) -> Result<(), String>
     Ok(())
 }
 
-pub fn build_proxy_env(proxy_port: u16, direct_domains: &[String]) -> BTreeMap<String, String> {
-    let proxy_url = format!("http://127.0.0.1:{proxy_port}");
-    let mut no_proxy = vec![
-        "localhost".to_string(),
-        "127.0.0.1".to_string(),
-        "10.0.0.0/8".to_string(),
-        "172.16.0.0/12".to_string(),
-        "192.168.0.0/16".to_string(),
-    ];
-    for domain in direct_domains {
-        if !domain.trim().is_empty() {
-            no_proxy.push(domain.trim().to_string());
+pub fn encode_proxy_userinfo(value: &str) -> String {
+    utf8_percent_encode(value, RFC3986_UNRESERVED_ESCAPE_SET).to_string()
+}
+
+pub fn build_no_proxy(direct_domains: &[String], site_url: Option<&str>) -> String {
+    let mut entries: Vec<String> = DEFAULT_NO_PROXY
+        .iter()
+        .map(|entry| (*entry).to_string())
+        .collect();
+    let mut seen: HashSet<String> = entries.iter().cloned().collect();
+
+    if let Some(raw_site_url) = site_url.map(str::trim).filter(|value| !value.is_empty())
+        && let Ok(parsed) = Url::parse(raw_site_url)
+        && let Some(host) = parsed.host_str()
+    {
+        let normalized_host = host
+            .trim()
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .to_ascii_lowercase();
+        if !normalized_host.is_empty() && seen.insert(normalized_host.clone()) {
+            entries.push(normalized_host);
         }
     }
-    let mut env = BTreeMap::new();
-    env.insert("HTTP_PROXY".to_string(), proxy_url.clone());
-    env.insert("HTTPS_PROXY".to_string(), proxy_url.clone());
-    env.insert("ALL_PROXY".to_string(), proxy_url);
-    env.insert("NO_PROXY".to_string(), no_proxy.join(","));
-    env
+
+    for domain in direct_domains {
+        let normalized_domain = domain
+            .trim()
+            .to_ascii_lowercase()
+            .trim_start_matches('.')
+            .to_string();
+        if !normalized_domain.is_empty() && seen.insert(normalized_domain.clone()) {
+            entries.push(normalized_domain);
+        }
+    }
+
+    entries.join(",")
+}
+
+pub fn build_proxy_env_with_auth(
+    proxy_port: u16,
+    proxy_username: &str,
+    proxy_password: &str,
+    direct_domains: &[String],
+    site_url: Option<&str>,
+) -> BTreeMap<String, String> {
+    let encoded_username = encode_proxy_userinfo(proxy_username);
+    let encoded_password = encode_proxy_userinfo(proxy_password);
+    let proxy_url = format!("http://{encoded_username}:{encoded_password}@127.0.0.1:{proxy_port}");
+    let no_proxy = build_no_proxy(direct_domains, site_url);
+    let mut environment = BTreeMap::new();
+    environment.insert("HTTP_PROXY".to_string(), proxy_url.clone());
+    environment.insert("HTTPS_PROXY".to_string(), proxy_url.clone());
+    environment.insert("ALL_PROXY".to_string(), proxy_url.clone());
+    environment.insert("http_proxy".to_string(), proxy_url.clone());
+    environment.insert("https_proxy".to_string(), proxy_url.clone());
+    environment.insert("all_proxy".to_string(), proxy_url);
+    environment.insert("NO_PROXY".to_string(), no_proxy.clone());
+    environment.insert("no_proxy".to_string(), no_proxy);
+    environment
+}
+
+pub fn build_proxy_env(proxy_port: u16, direct_domains: &[String]) -> BTreeMap<String, String> {
+    let proxy_url = format!("http://127.0.0.1:{proxy_port}");
+    let no_proxy = build_no_proxy(direct_domains, None);
+    let mut environment = BTreeMap::new();
+    environment.insert("HTTP_PROXY".to_string(), proxy_url.clone());
+    environment.insert("HTTPS_PROXY".to_string(), proxy_url.clone());
+    environment.insert("ALL_PROXY".to_string(), proxy_url.clone());
+    environment.insert("http_proxy".to_string(), proxy_url.clone());
+    environment.insert("https_proxy".to_string(), proxy_url.clone());
+    environment.insert("all_proxy".to_string(), proxy_url);
+    environment.insert("NO_PROXY".to_string(), no_proxy.clone());
+    environment.insert("no_proxy".to_string(), no_proxy);
+    environment
+}
+
+fn error_response(status: StatusCode, message: String) -> Response {
+    (status, Json(json!({ "error": message }))).into_response()
 }
 
 fn normalize_os(raw: &str) -> String {
@@ -274,216 +376,79 @@ fn normalize_arch(raw: &str) -> String {
     }
 }
 
-fn extract_global_config(raw: &Value) -> VpnGlobalConfig {
-    let mihomo_version = raw
-        .get("mihomo_version")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .trim()
-        .to_string();
-    let health_check_url = raw
-        .get("health_check_url")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .unwrap_or(DEFAULT_HEALTH_CHECK_URL)
-        .to_string();
-    let direct_domains = raw
-        .get("direct_domains")
-        .and_then(Value::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(Value::as_str)
-                .map(|value| value.trim().to_string())
-                .filter(|value| !value.is_empty())
-                .collect()
-        })
-        .unwrap_or_default();
-    let subscriptions = raw
-        .get("subscriptions")
-        .and_then(Value::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(|item| {
-                    let name = item.get("name").and_then(Value::as_str)?.trim().to_string();
-                    if name.is_empty() {
-                        return None;
-                    }
-                    let refresh_hours = item
-                        .get("refresh_hours")
-                        .and_then(Value::as_i64)
-                        .unwrap_or(12);
-                    Some(SubscriptionEntry {
-                        name,
-                        refresh_hours,
-                    })
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    let mut agents = BTreeMap::new();
-    if let Some(raw_agents) = raw.get("agents").and_then(Value::as_object) {
-        for (key, value) in raw_agents {
-            let trimmed_key = key.trim();
-            if let Ok(parsed_id) = trimmed_key.parse::<i64>() {
-                if parsed_id > 0 {
-                    agents.insert(
-                        parsed_id.to_string(),
-                        StoredAgentEntry {
-                            enabled: value
-                                .get("enabled")
-                                .and_then(Value::as_bool)
-                                .unwrap_or(false),
-                            selected_node: value
-                                .get("selected_node")
-                                .and_then(Value::as_str)
-                                .unwrap_or("")
-                                .trim()
-                                .to_string(),
-                            inject_for_tasks: value
-                                .get("inject_for_tasks")
-                                .and_then(Value::as_bool)
-                                .unwrap_or(false),
-                            proxy_port: value
-                                .get("proxy_port")
-                                .and_then(Value::as_u64)
-                                .and_then(|port| u16::try_from(port).ok()),
-                            controller_port: value
-                                .get("controller_port")
-                                .and_then(Value::as_u64)
-                                .and_then(|port| u16::try_from(port).ok()),
-                        },
-                    );
-                }
-            }
-        }
-    }
-    VpnGlobalConfig {
-        mihomo_version,
-        subscriptions,
-        direct_domains,
-        health_check_url,
-        agents,
-    }
-}
-
-async fn decrypt_via_host(state: &VpnPluginState, ciphertext: &str) -> String {
-    let trimmed = ciphertext.trim();
-    if trimmed.is_empty() {
-        return String::new();
-    }
-    let url = format!("{}/_internal/host/crypto/decrypt", state.host_url);
-    if let Ok(response) = state
-        .http_client
-        .post(&url)
-        .json(&json!({ "ciphertext": trimmed }))
-        .send()
-        .await
-    {
-        if response.status().is_success() {
-            if let Ok(parsed) = response.json::<Value>().await {
-                if let Some(plain) = parsed.get("plaintext").and_then(Value::as_str) {
-                    return plain.trim().to_string();
-                }
-            }
-        }
-    }
-    trimmed.to_string()
-}
-
-async fn encrypt_via_host(state: &VpnPluginState, plaintext: &str) -> String {
-    let trimmed = plaintext.trim();
-    if trimmed.is_empty() {
-        return String::new();
-    }
-    let url = format!("{}/_internal/host/crypto/encrypt", state.host_url);
-    if let Ok(response) = state
-        .http_client
-        .post(&url)
-        .json(&json!({ "plaintext": trimmed }))
-        .send()
-        .await
-    {
-        if response.status().is_success() {
-            if let Ok(parsed) = response.json::<Value>().await {
-                if let Some(cipher) = parsed.get("ciphertext").and_then(Value::as_str) {
-                    return cipher.trim().to_string();
-                }
-            }
-        }
-    }
-    trimmed.to_string()
-}
-
-async fn load_config_and_decrypted_secrets(state: &VpnPluginState) -> (VpnGlobalConfig, Value) {
-    let host_config_url = format!("{}/_internal/host/plugins/{PLUGIN_ID}/config", state.host_url);
-    if let Ok(response) = state.http_client.get(&host_config_url).send().await {
-        if response.status().is_success() {
-            if let Ok(parsed) = response.json::<Value>().await {
-                let config_val = parsed.get("config").cloned().unwrap_or_else(|| json!({}));
-                let secrets_val = parsed.get("secrets").cloned().unwrap_or_else(|| json!({}));
-                let has_data = config_val.as_object().is_some_and(|map| !map.is_empty())
-                    || secrets_val.as_object().is_some_and(|map| !map.is_empty());
-                if has_data {
-                    return (extract_global_config(&config_val), secrets_val);
-                }
-            }
-        }
-    }
-
+async fn load_vpn_client_agents(state: &VpnPluginState) -> Vec<ClientAgentRow> {
     if let Some(pool) = &state.pool {
-        if let Ok(Some(record)) = sqlx::query(
-            "SELECT config, secrets FROM public.plugin_system_pluginglobalconfig WHERE plugin_id = $1 LIMIT 1",
+        let rows = sqlx::query(
+            "SELECT id::bigint AS id, name, status, platform, arch, features, modules_state
+             FROM public.client_agents_clientagent
+             WHERE revoked_at IS NULL
+             ORDER BY name ASC",
         )
-        .bind(PLUGIN_ID)
+        .fetch_all(pool)
+        .await
+        .unwrap_or_default();
+
+        let mut result = Vec::new();
+        for row in rows {
+            let features_value: Value = row.try_get("features").unwrap_or_else(|_| json!([]));
+            let features: Vec<String> = features_value
+                .as_array()
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            if !features.iter().any(|feature| feature == "vpn") {
+                continue;
+            }
+            let modules_value: Value = row.try_get("modules_state").unwrap_or_else(|_| json!([]));
+            let modules_state = modules_value.as_array().cloned().unwrap_or_default();
+            let platform: String = row.try_get("platform").unwrap_or_default();
+            let arch: String = row.try_get("arch").unwrap_or_default();
+            result.push(ClientAgentRow {
+                id: row.try_get("id").unwrap_or_default(),
+                name: row.try_get("name").unwrap_or_default(),
+                status: row
+                    .try_get::<String, _>("status")
+                    .unwrap_or_else(|_| "OFFLINE".to_string()),
+                os: normalize_os(&platform),
+                arch: normalize_arch(&arch),
+                features,
+                modules_state,
+            });
+        }
+        return result;
+    }
+
+    let mut result: Vec<ClientAgentRow> = state
+        .memory_client_agents
+        .iter()
+        .map(|entry| entry.clone())
+        .filter(|agent| agent.features.iter().any(|feature| feature == "vpn"))
+        .collect();
+    result.sort_by(|left, right| left.name.cmp(&right.name));
+    result
+}
+
+async fn load_single_client_agent(state: &VpnPluginState, agent_id: i64) -> Option<ClientAgentRow> {
+    if let Some(pool) = &state.pool {
+        let row = sqlx::query(
+            "SELECT id::bigint AS id, name, status, platform, arch, features, modules_state
+             FROM public.client_agents_clientagent
+             WHERE id = $1 AND revoked_at IS NULL
+             LIMIT 1",
+        )
+        .bind(agent_id)
         .fetch_optional(pool)
         .await
-        {
-            let config_val: Value = record.try_get("config").unwrap_or_else(|_| json!({}));
-            let raw_secrets: Value = record.try_get("secrets").unwrap_or_else(|_| json!({}));
-            let mut decrypted_map = serde_json::Map::new();
-            if let Some(map) = raw_secrets.as_object() {
-                for (key, value) in map {
-                    if let Some(text) = value.as_str() {
-                        let plain = decrypt_via_host(state, text).await;
-                        decrypted_map.insert(key.clone(), Value::String(plain));
-                    }
-                }
-            }
-            return (extract_global_config(&config_val), Value::Object(decrypted_map));
-        }
-    }
+        .ok()
+        .flatten()?;
 
-    let fallback_version = state.mihomo_version.read().await.clone();
-    (
-        VpnGlobalConfig {
-            mihomo_version: fallback_version,
-            subscriptions: Vec::new(),
-            direct_domains: Vec::new(),
-            health_check_url: DEFAULT_HEALTH_CHECK_URL.to_string(),
-            agents: BTreeMap::new(),
-        },
-        json!({}),
-    )
-}
-
-async fn load_vpn_client_agents(pool: &PgPool) -> Vec<ClientAgentRow> {
-    let rows = sqlx::query(
-        "SELECT id::bigint AS id, name, status, platform, arch, features, modules_state
-         FROM public.client_agents_clientagent
-         WHERE revoked_at IS NULL
-         ORDER BY name ASC",
-    )
-    .fetch_all(pool)
-    .await
-    .unwrap_or_default();
-
-    let mut result = Vec::new();
-    for row in rows {
-        let features_val: Value = row.try_get("features").unwrap_or_else(|_| json!([]));
-        let features: Vec<String> = features_val
+        let features_value: Value = row.try_get("features").unwrap_or_else(|_| json!([]));
+        let features: Vec<String> = features_value
             .as_array()
             .map(|items| {
                 items
@@ -493,14 +458,11 @@ async fn load_vpn_client_agents(pool: &PgPool) -> Vec<ClientAgentRow> {
                     .collect()
             })
             .unwrap_or_default();
-        if !features.iter().any(|feature| feature == "vpn") {
-            continue;
-        }
-        let modules_val: Value = row.try_get("modules_state").unwrap_or_else(|_| json!([]));
-        let modules_state = modules_val.as_array().cloned().unwrap_or_default();
+        let modules_value: Value = row.try_get("modules_state").unwrap_or_else(|_| json!([]));
+        let modules_state = modules_value.as_array().cloned().unwrap_or_default();
         let platform: String = row.try_get("platform").unwrap_or_default();
         let arch: String = row.try_get("arch").unwrap_or_default();
-        result.push(ClientAgentRow {
+        return Some(ClientAgentRow {
             id: row.try_get("id").unwrap_or_default(),
             name: row.try_get("name").unwrap_or_default(),
             status: row
@@ -512,48 +474,11 @@ async fn load_vpn_client_agents(pool: &PgPool) -> Vec<ClientAgentRow> {
             modules_state,
         });
     }
-    result
-}
 
-async fn load_single_client_agent(pool: &PgPool, agent_id: i64) -> Option<ClientAgentRow> {
-    let row = sqlx::query(
-        "SELECT id::bigint AS id, name, status, platform, arch, features, modules_state
-         FROM public.client_agents_clientagent
-         WHERE id = $1 AND revoked_at IS NULL
-         LIMIT 1",
-    )
-    .bind(agent_id)
-    .fetch_optional(pool)
-    .await
-    .ok()
-    .flatten()?;
-
-    let features_val: Value = row.try_get("features").unwrap_or_else(|_| json!([]));
-    let features: Vec<String> = features_val
-        .as_array()
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(Value::as_str)
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default();
-    let modules_val: Value = row.try_get("modules_state").unwrap_or_else(|_| json!([]));
-    let modules_state = modules_val.as_array().cloned().unwrap_or_default();
-    let platform: String = row.try_get("platform").unwrap_or_default();
-    let arch: String = row.try_get("arch").unwrap_or_default();
-    Some(ClientAgentRow {
-        id: row.try_get("id").unwrap_or_default(),
-        name: row.try_get("name").unwrap_or_default(),
-        status: row
-            .try_get::<String, _>("status")
-            .unwrap_or_else(|_| "OFFLINE".to_string()),
-        os: normalize_os(&platform),
-        arch: normalize_arch(&arch),
-        features,
-        modules_state,
-    })
+    state
+        .memory_client_agents
+        .get(&agent_id)
+        .map(|entry| entry.clone())
 }
 
 fn find_mihomo_module_state(modules_state: &[Value]) -> Option<&Value> {
@@ -562,32 +487,35 @@ fn find_mihomo_module_state(modules_state: &[Value]) -> Option<&Value> {
         .find(|entry| entry.get("id").and_then(Value::as_str) == Some(MIHOMO_MODULE_ID))
 }
 
-fn serialize_agent_item(
-    agent: &ClientAgentRow,
+pub fn evaluate_agent_status(
     config_entry: Option<&StoredAgentEntry>,
-    delays: &BTreeMap<String, Option<i64>>,
+    agent: Option<&ClientAgentRow>,
 ) -> Value {
     let default_entry = StoredAgentEntry::default();
     let entry = config_entry.unwrap_or(&default_entry);
     let enabled = entry.enabled;
-    let online = agent.status == "ONLINE";
-    let has_vpn_feature = agent.features.iter().any(|feature| feature == "vpn");
-    let module_state = find_mihomo_module_state(&agent.modules_state);
+    let online = agent.is_some_and(|info| info.status == "ONLINE");
+    let has_vpn_feature =
+        agent.is_some_and(|info| info.features.iter().any(|feature| feature == "vpn"));
+    let module_state = agent.and_then(|info| find_mihomo_module_state(&info.modules_state));
     let state_text = module_state
         .and_then(|item| item.get("state").and_then(Value::as_str))
         .filter(|value| !value.is_empty())
         .unwrap_or("stopped");
-    let module_version = module_state
-        .and_then(|item| item.get("version").and_then(Value::as_str))
-        .unwrap_or("");
-    let health = module_state.and_then(|item| item.get("health")).filter(|value| value.is_object());
+    let health = module_state
+        .and_then(|item| item.get("health"))
+        .filter(|value| value.is_object());
     let health_ok = health
         .and_then(|item| item.get("ok").and_then(Value::as_bool))
         .unwrap_or(false);
     let healthy = enabled && online && state_text == "running" && health_ok;
 
     let (node, delay_ms, error_text) = if !enabled {
-        (String::new(), Value::Null, "该 Agent 未启用 VPN。".to_string())
+        (
+            String::new(),
+            Value::Null,
+            "该 Agent 未启用 VPN。".to_string(),
+        )
     } else {
         let reported_node = health
             .and_then(|item| item.get("node").and_then(Value::as_str))
@@ -604,6 +532,8 @@ fn serialize_agent_item(
             .unwrap_or(Value::Null);
         let resolved_error = if healthy {
             String::new()
+        } else if agent.is_none() {
+            "Agent 不存在或已吊销。".to_string()
         } else if !has_vpn_feature {
             "该 Agent 未开启 vpn 功能。".to_string()
         } else if !online {
@@ -616,38 +546,62 @@ fn serialize_agent_item(
                 .map(str::trim)
                 .filter(|value| !value.is_empty());
             match module_error {
-                Some(message) => message.to_string(),
+                Some(message) => sanitize_error(message),
                 None => format!("mihomo 模块状态为 {state_text}。"),
             }
         } else {
-            health
+            let health_error = health
                 .and_then(|item| item.get("error").and_then(Value::as_str))
                 .map(str::trim)
                 .filter(|value| !value.is_empty())
-                .unwrap_or("mihomo 健康检查未通过。")
-                .to_string()
+                .unwrap_or("mihomo 健康检查未通过。");
+            sanitize_error(health_error)
         };
         (resolved_node, resolved_delay, resolved_error)
     };
 
     json!({
+        "enabled": enabled,
+        "healthy": healthy,
+        "node": node,
+        "delay_ms": delay_ms,
+        "state": state_text,
+        "error": error_text,
+        "proxy_port": entry.proxy_port
+    })
+}
+
+fn serialize_agent_item(
+    agent: &ClientAgentRow,
+    config_entry: Option<&StoredAgentEntry>,
+    delays: &BTreeMap<String, Option<i64>>,
+) -> Value {
+    let default_entry = StoredAgentEntry::default();
+    let entry = config_entry.unwrap_or(&default_entry);
+    let module_state = find_mihomo_module_state(&agent.modules_state);
+    let module_version = module_state
+        .and_then(|item| item.get("version").and_then(Value::as_str))
+        .unwrap_or("");
+    let evaluated = evaluate_agent_status(Some(entry), Some(agent));
+
+    json!({
         "id": agent.id,
         "name": agent.name,
         "status": agent.status,
-        "online": online,
+        "online": agent.status == "ONLINE",
         "os": agent.os,
         "arch": agent.arch,
-        "enabled": enabled,
+        "enabled": entry.enabled,
         "selected_node": entry.selected_node,
         "inject_for_tasks": entry.inject_for_tasks,
         "proxy_port": entry.proxy_port,
         "controller_port": entry.controller_port,
-        "healthy": healthy,
-        "state": state_text,
+        "healthy": evaluated["healthy"],
+        "state": evaluated["state"],
         "module_version": module_version,
-        "node": node,
-        "delay_ms": delay_ms,
-        "error": error_text,
+        "node": evaluated["node"],
+        "delay_ms": evaluated["delay_ms"],
+        "error": evaluated["error"],
         "delays": delays
     })
 }
@@ -692,354 +646,54 @@ pub fn build_duplicate_node_warnings(agent_items: &[Value]) -> Vec<Value> {
     warnings
 }
 
-fn is_blocked_ipv4(address: Ipv4Addr) -> bool {
-    let octets = address.octets();
-    address.is_loopback()
-        || address.is_private()
-        || address.is_link_local()
-        || address.is_multicast()
-        || address.is_unspecified()
-        || octets[0] == 0
-        || (octets[0] == 100 && (octets[1] & 0b1100_0000) == 64)
-        || octets[0] >= 240
-}
-
-fn is_blocked_ipv6(address: Ipv6Addr) -> bool {
-    if let Some(mapped) = address.to_ipv4_mapped() {
-        return is_blocked_ipv4(mapped);
-    }
-    let segments = address.segments();
-    address.is_loopback()
-        || address.is_unspecified()
-        || address.is_multicast()
-        || (segments[0] & 0xfe00) == 0xfc00
-        || (segments[0] & 0xffc0) == 0xfe80
-}
-
-fn is_blocked_server(server: &str) -> bool {
-    let host = server.trim().to_ascii_lowercase();
-    let host = host.trim_end_matches('.');
-    if host.is_empty()
-        || host.contains('\0')
-        || host.contains('\r')
-        || host.contains('\n')
-        || host.contains(' ')
-    {
-        return true;
-    }
-    if host == "localhost"
-        || host.ends_with(".cluster.local")
-        || host.ends_with(".localhost")
-        || host.ends_with(".local")
-    {
-        return true;
-    }
-    let stripped = host.trim_start_matches('[').trim_end_matches(']');
-    match stripped.parse::<IpAddr>() {
-        Ok(IpAddr::V4(v4)) => is_blocked_ipv4(v4),
-        Ok(IpAddr::V6(v6)) => is_blocked_ipv6(v6),
-        Err(_) => false,
+fn parse_delay_value(value: Option<&Value>) -> Option<i64> {
+    match value? {
+        Value::Bool(_) => None,
+        Value::Number(number) => number
+            .as_i64()
+            .or_else(|| number.as_f64().map(|float_value| float_value as i64)),
+        _ => None,
     }
 }
 
-fn decode_base64_flexible(raw: &str) -> Option<String> {
-    let cleaned: String = raw.chars().filter(|character| !character.is_whitespace()).collect();
-    if cleaned.is_empty() {
-        return None;
-    }
-    let padding = (4 - (cleaned.len() % 4)) % 4;
-    let padded = format!("{cleaned}{}", "=".repeat(padding));
-    let decoded = URL_SAFE
-        .decode(padded.as_bytes())
-        .or_else(|_| BASE64_STANDARD.decode(padded.as_bytes()))
-        .ok()?;
-    String::from_utf8(decoded).ok()
+fn parse_payload_agent_id(payload: &Value) -> Option<i64> {
+    payload
+        .get("agent_id")
+        .or_else(|| payload.get("client_agent_id"))
+        .and_then(|value| {
+            value
+                .as_i64()
+                .or_else(|| value.as_str().and_then(|text| text.trim().parse::<i64>().ok()))
+        })
+        .filter(|agent_id| *agent_id > 0)
 }
 
-fn percent_decode(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let mut output = Vec::with_capacity(bytes.len());
-    let mut index = 0;
-    while index < bytes.len() {
-        if bytes[index] == b'%' && index + 2 < bytes.len() {
-            if let Ok(text) = std::str::from_utf8(&bytes[index + 1..index + 3]) {
-                if let Ok(value) = u8::from_str_radix(text, 16) {
-                    output.push(value);
-                    index += 3;
-                    continue;
-                }
-            }
-        }
-        output.push(bytes[index]);
-        index += 1;
-    }
-    String::from_utf8_lossy(&output).to_string()
-}
-
-fn parse_uri_host_port_name(uri: &str, default_prefix: &str, proxy_type: &str) -> Option<(String, String, String, u16)> {
-    let (_, after_scheme) = uri.split_once("://")?;
-    let (main_part, fragment) = match after_scheme.split_once('#') {
-        Some((left, right)) => (left, percent_decode(right).trim().to_string()),
-        None => (after_scheme, String::new()),
-    };
-    let authority_part = main_part.split('?').next().unwrap_or(main_part);
-    let authority = authority_part.split('/').next().unwrap_or(authority_part);
-    let host_port = authority.rsplit('@').next().unwrap_or(authority);
-    let (host, port_text) = if let Some(rest) = host_port.strip_prefix('[') {
-        let (ipv6, after_bracket) = rest.split_once(']')?;
-        let port = after_bracket.strip_prefix(':')?;
-        (ipv6.trim().to_string(), port.trim())
-    } else {
-        let (host, port) = host_port.rsplit_once(':')?;
-        (host.trim().to_string(), port.trim())
-    };
-    let port: u16 = port_text.parse().ok()?;
-    let name = if !fragment.is_empty() {
-        fragment
-    } else {
-        format!("{default_prefix}-{host}")
-    };
-    Some((name, proxy_type.to_string(), host, port))
-}
-
-fn parse_uri_line(line: &str) -> Option<(String, String, String, u16)> {
-    let trimmed = line.trim();
-    let lower = trimmed.to_ascii_lowercase();
-    if lower.starts_with("vmess://") {
-        let encoded = trimmed.get(8..)?.trim();
-        let decoded = decode_base64_flexible(encoded)?;
-        let parsed: Value = serde_json::from_str(&decoded).ok()?;
-        let server = parsed.get("add").and_then(Value::as_str)?.trim().to_string();
-        let port = parsed
-            .get("port")
-            .and_then(|value| value.as_u64().or_else(|| value.as_str().and_then(|text| text.parse().ok())))
-            .and_then(|value| u16::try_from(value).ok())?;
-        let name = parsed
-            .get("ps")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(str::to_string)
-            .unwrap_or_else(|| format!("vmess-{server}"));
-        return Some((name, "vmess".to_string(), server, port));
-    }
-    if lower.starts_with("vless://") {
-        return parse_uri_host_port_name(trimmed, "vless", "vless");
-    }
-    if lower.starts_with("trojan://") {
-        return parse_uri_host_port_name(trimmed, "trojan", "trojan");
-    }
-    if lower.starts_with("hysteria2://") || lower.starts_with("hy2://") {
-        return parse_uri_host_port_name(trimmed, "hy2", "hysteria2");
-    }
-    if lower.starts_with("ss://") {
-        let body = trimmed.get(5..)?;
-        if !body.contains('@') {
-            let (main_part, fragment) = match body.split_once('#') {
-                Some((left, right)) => (left, percent_decode(right).trim().to_string()),
-                None => (body, String::new()),
-            };
-            let decoded = decode_base64_flexible(main_part.split('?').next().unwrap_or(main_part))?;
-            let (_, host_port) = decoded.rsplit_once('@')?;
-            let reconstructed = format!("ss://user@{host_port}#{fragment}");
-            return parse_uri_host_port_name(&reconstructed, "ss", "ss");
-        }
-        return parse_uri_host_port_name(trimmed, "ss", "ss");
-    }
-    None
-}
-
-fn sanitize_raw_node(name: &str, proxy_type: &str, server: &str, port: u16) -> Option<(String, String)> {
-    let cleaned_name = name.trim();
-    if cleaned_name.is_empty()
-        || cleaned_name.contains('\0')
-        || cleaned_name.contains('\r')
-        || cleaned_name.contains('\n')
-    {
-        return None;
-    }
-    let upper = cleaned_name.to_ascii_uppercase();
-    if RESERVED_NODE_NAMES.contains(&upper.as_str()) {
-        return None;
-    }
-    let cleaned_type = proxy_type.trim().to_ascii_lowercase();
-    if !SUPPORTED_PROXY_TYPES.contains(&cleaned_type.as_str()) {
-        return None;
-    }
-    if port == 0 || is_blocked_server(server) {
-        return None;
-    }
-    Some((cleaned_name.to_string(), cleaned_type))
-}
-
-fn parse_yaml_proxies(raw_text: &str) -> Vec<(String, String)> {
-    let Ok(parsed) = serde_yaml::from_str::<Value>(raw_text) else {
-        return Vec::new();
-    };
-    let items = if let Some(proxies) = parsed.get("proxies").and_then(Value::as_array) {
-        proxies.clone()
-    } else if let Some(array) = parsed.as_array() {
-        array.clone()
-    } else {
-        return Vec::new();
-    };
-    let mut output = Vec::new();
-    for item in items {
-        let Some(object) = item.as_object() else {
-            continue;
-        };
-        let name = object.get("name").and_then(Value::as_str).unwrap_or("");
-        let proxy_type = object.get("type").and_then(Value::as_str).unwrap_or("");
-        let server = object.get("server").and_then(Value::as_str).unwrap_or("");
-        let port = object
-            .get("port")
-            .and_then(|value| value.as_u64().or_else(|| value.as_str().and_then(|text| text.parse().ok())))
-            .and_then(|value| u16::try_from(value).ok())
-            .unwrap_or(0);
-        if let Some(sanitized) = sanitize_raw_node(name, proxy_type, server, port) {
-            output.push(sanitized);
-        }
-    }
-    output
-}
-
-fn parse_uri_lines(text: &str) -> Vec<(String, String)> {
-    let mut output = Vec::new();
-    for line in text.lines() {
-        if let Some((name, proxy_type, server, port)) = parse_uri_line(line) {
-            if let Some(sanitized) = sanitize_raw_node(&name, &proxy_type, &server, port) {
-                output.push(sanitized);
-            }
-        }
-    }
-    output
-}
-
-pub fn parse_subscription_payload(raw_text: &str) -> Vec<(String, String)> {
-    let trimmed = raw_text.trim();
-    if trimmed.is_empty() {
-        return Vec::new();
-    }
-    let direct_uris = parse_uri_lines(trimmed);
-    if !direct_uris.is_empty() {
-        return direct_uris;
-    }
-    let yaml_nodes = parse_yaml_proxies(trimmed);
-    if !yaml_nodes.is_empty() {
-        return yaml_nodes;
-    }
-    if let Some(decoded) = decode_base64_flexible(trimmed) {
-        return parse_uri_lines(&decoded);
-    }
-    Vec::new()
-}
-
-fn deduplicate_nodes(sourced_groups: Vec<(String, Vec<(String, String)>)>) -> Vec<VpnNodeEntry> {
-    let mut result = Vec::new();
-    let mut used_names: HashSet<String> = HashSet::new();
-    for (source_name, nodes) in sourced_groups {
-        for (name, node_type) in nodes {
-            if result.len() >= MAX_TOTAL_NODES {
-                return result;
-            }
-            let mut candidate = name;
-            if used_names.contains(&candidate) {
-                let prefixed = if !source_name.is_empty() {
-                    format!("{source_name}/{candidate}")
-                } else {
-                    candidate.clone()
-                };
-                if !used_names.contains(&prefixed) {
-                    candidate = prefixed;
-                } else {
-                    let mut suffix = 2u32;
-                    while used_names.contains(&format!("{prefixed} #{suffix}")) {
-                        suffix += 1;
-                    }
-                    candidate = format!("{prefixed} #{suffix}");
-                }
-            }
-            used_names.insert(candidate.clone());
-            result.push(VpnNodeEntry {
-                name: candidate,
-                node_type,
-                source: source_name.clone(),
-                delay_ms: None,
-            });
-        }
-    }
-    result
-}
-
-async fn refresh_nodes_from_config(state: &VpnPluginState) -> (VpnGlobalConfig, Vec<VpnNodeEntry>) {
-    let (config, secrets) = load_config_and_decrypted_secrets(state).await;
-    let mut sourced_groups: Vec<(String, Vec<(String, String)>)> = Vec::new();
-    for subscription in &config.subscriptions {
-        let secret_key = format!("{SUBSCRIPTION_SECRET_PREFIX}{}", subscription.name);
-        let url = secrets
-            .get(&secret_key)
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .unwrap_or("");
-        if url.is_empty() {
-            continue;
-        }
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .timeout(Duration::from_secs(10))
-            .build()
-            .unwrap_or_else(|_| state.http_client.clone());
-        if let Ok(response) = client
-            .get(url)
-            .header("User-Agent", SUBSCRIPTION_USER_AGENT)
-            .send()
-            .await
-        {
-            if response.status().is_success() {
-                if let Ok(raw_text) = response.text().await {
-                    let parsed = parse_subscription_payload(&raw_text);
-                    if !parsed.is_empty() {
-                        sourced_groups.push((subscription.name.clone(), parsed));
-                    }
-                }
-            }
-        }
-    }
-    let manual_yaml = secrets
-        .get(MANUAL_PROXIES_SECRET)
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .trim();
-    if !manual_yaml.is_empty() {
-        let parsed = parse_yaml_proxies(manual_yaml);
-        if !parsed.is_empty() {
-            sourced_groups.push(("manual".to_string(), parsed));
-        }
-    }
-    let merged = deduplicate_nodes(sourced_groups);
-    if !merged.is_empty() || (config.subscriptions.is_empty() && manual_yaml.is_empty()) {
-        *state.node_cache.write().await = merged.clone();
-    }
-    (config, merged)
-}
-
-fn allocate_port(used_ports: &mut HashSet<u16>) -> Result<u16, String> {
-    let span = (PORT_RANGE_END - PORT_RANGE_START + 1) as usize;
-    if used_ports.len() >= span {
-        return Err("可用本地代理端口范围已耗尽。".to_string());
-    }
-    let mut rng = rand::thread_rng();
-    loop {
-        let candidate = rng.gen_range(PORT_RANGE_START..=PORT_RANGE_END);
-        if used_ports.insert(candidate) {
-            return Ok(candidate);
-        }
-    }
+fn mihomo_urls_by_platform() -> Value {
+    json!({
+        "linux-x64": "https://github.com/MetaCubeX/mihomo/releases/download/v{version}/mihomo-linux-amd64-v{version}.gz",
+        "linux-arm64": "https://github.com/MetaCubeX/mihomo/releases/download/v{version}/mihomo-linux-arm64-v{version}.gz",
+        "darwin-arm64": "https://github.com/MetaCubeX/mihomo/releases/download/v{version}/mihomo-darwin-arm64-v{version}.gz",
+        "darwin-x64": "https://github.com/MetaCubeX/mihomo/releases/download/v{version}/mihomo-darwin-amd64-v{version}.gz",
+        "windows-x64": "https://github.com/MetaCubeX/mihomo/releases/download/v{version}/mihomo-windows-amd64-v{version}.zip"
+    })
 }
 
 pub fn build_router(state: Arc<VpnPluginState>) -> Router {
     Router::new()
         .route("/_internal/health", get(internal_health))
+        .route("/_internal/manifest", get(internal_manifest))
+        .route(
+            "/_internal/config/global/serialize",
+            post(internal_config_global_serialize),
+        )
+        .route(
+            "/_internal/config/global/validate_and_split",
+            post(internal_config_global_validate_and_split),
+        )
+        .route(
+            "/_internal/config/global/after_save",
+            post(internal_config_global_after_save),
+        )
         .route(
             "/_internal/services/{service_name}/call",
             post(internal_call_service),
@@ -1069,396 +723,434 @@ pub fn build_service(state: Arc<VpnPluginState>) -> NormalizePath<Router> {
 }
 
 async fn internal_health() -> Json<Value> {
-    Json(json!({ "ok": true, "plugin_id": "vpn", "version": "0.4.2" }))
+    Json(json!({
+        "ok": true,
+        "plugin_id": PLUGIN_ID,
+        "version": env!("CARGO_PKG_VERSION")
+    }))
+}
+
+async fn internal_manifest(
+    State(state): State<Arc<VpnPluginState>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err((status, message)) = verify_internal_token(&headers, &state.internal_token) {
+        return error_response(status, message);
+    }
+    let manifest: Value = serde_json::from_str(include_str!("../plugin.json"))
+        .unwrap_or_else(|_| json!({ "id": PLUGIN_ID }));
+    Json(manifest).into_response()
+}
+
+async fn internal_config_global_serialize(
+    State(state): State<Arc<VpnPluginState>>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if let Err((status, message)) = verify_internal_token(&headers, &state.internal_token) {
+        return error_response(status, message);
+    }
+    let raw_config = body.get("config").cloned().unwrap_or_else(|| json!({}));
+    let raw_secrets = body.get("secrets").cloned().unwrap_or_else(|| json!({}));
+    let serialized = serialize_global_config(&raw_config, &raw_secrets);
+    Json(json!({ "config": serialized })).into_response()
+}
+
+async fn internal_config_global_validate_and_split(
+    State(state): State<Arc<VpnPluginState>>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if let Err((status, message)) = verify_internal_token(&headers, &state.internal_token) {
+        return error_response(status, message);
+    }
+    let raw_config = body
+        .get("raw_config")
+        .or_else(|| body.get("config"))
+        .cloned()
+        .unwrap_or(Value::Null);
+    let existing_config = body
+        .get("existing_config")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    let existing_secrets = body
+        .get("existing_secrets")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    match normalize_global_config(&state, &raw_config, &existing_config, &existing_secrets).await {
+        Ok((config, secrets)) => {
+            Json(json!({ "config": config, "secrets": secrets })).into_response()
+        }
+        Err(error) => {
+            let status = if error.contains("加密") {
+                StatusCode::BAD_GATEWAY
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            error_response(status, error)
+        }
+    }
+}
+
+async fn internal_config_global_after_save(
+    State(state): State<Arc<VpnPluginState>>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if let Err((status, message)) = verify_internal_token(&headers, &state.internal_token) {
+        return error_response(status, message);
+    }
+    let raw_config = body.get("config").unwrap_or(&body);
+    let config = extract_global_config(raw_config);
+    let synced_agent_ids = sync_enabled_agents(&state, &config).await;
+    Json(json!({ "ok": true, "synced_agent_ids": synced_agent_ids })).into_response()
 }
 
 async fn build_vpn_status_payload(
     state: &VpnPluginState,
     include_subscriptions: bool,
 ) -> Value {
-    if let Some(pool) = &state.pool {
-        let (config, _) = load_config_and_decrypted_secrets(state).await;
-        let client_agents = load_vpn_client_agents(pool).await;
-        let items: Vec<Value> = client_agents
+    let (config, _) = load_config_and_decrypted_secrets(state).await;
+    let client_agents = load_vpn_client_agents(state).await;
+    let items: Vec<Value> = client_agents
+        .iter()
+        .map(|agent| {
+            let agent_key = agent.id.to_string();
+            let delays = state.get_agent_delays(agent.id);
+            serialize_agent_item(agent, config.agents.get(&agent_key), &delays)
+        })
+        .collect();
+    let warnings = build_duplicate_node_warnings(&items);
+    if include_subscriptions {
+        let subscriptions: Vec<Value> = config
+            .subscriptions
             .iter()
-            .map(|agent| {
-                let agent_key = agent.id.to_string();
-                let delays = state
-                    .agent_delays
-                    .get(&agent.id)
-                    .map(|entry| entry.clone())
-                    .unwrap_or_default();
-                serialize_agent_item(agent, config.agents.get(&agent_key), &delays)
+            .map(|entry| {
+                json!({
+                    "name": entry.name,
+                    "refresh_hours": entry.refresh_hours
+                })
             })
             .collect();
-        let warnings = build_duplicate_node_warnings(&items);
-        if include_subscriptions {
-            let subscriptions: Vec<Value> = config
-                .subscriptions
-                .iter()
-                .map(|entry| {
-                    json!({
-                        "name": entry.name,
-                        "refresh_hours": entry.refresh_hours
-                    })
-                })
-                .collect();
-            return json!({
-                "mihomo_version": config.mihomo_version,
-                "health_check_url": config.health_check_url,
-                "agents": items,
-                "duplicate_node_warnings": warnings,
-                "subscriptions": subscriptions
-            });
-        }
         return json!({
             "mihomo_version": config.mihomo_version,
+            "health_check_url": config.health_check_url,
             "agents": items,
-            "duplicate_node_warnings": warnings
-        });
-    }
-
-    let version = state.mihomo_version.read().await.clone();
-    let agents: Vec<VpnAgentConfig> = state.agents.iter().map(|entry| entry.clone()).collect();
-    if include_subscriptions {
-        return json!({
-            "mihomo_version": version,
-            "health_check_url": DEFAULT_HEALTH_CHECK_URL,
-            "agents": agents,
-            "duplicate_node_warnings": [],
-            "subscriptions": []
+            "duplicate_node_warnings": warnings,
+            "subscriptions": subscriptions
         });
     }
     json!({
-        "mihomo_version": version,
-        "agents": agents,
-        "duplicate_node_warnings": []
+        "mihomo_version": config.mihomo_version,
+        "agents": items,
+        "duplicate_node_warnings": warnings
     })
 }
 
-async fn get_vpn_status_full(State(state): State<Arc<VpnPluginState>>) -> Json<Value> {
-    Json(build_vpn_status_payload(&state, true).await)
+async fn get_vpn_status_full(
+    State(state): State<Arc<VpnPluginState>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err((status, message)) =
+        authenticate_admin_request(state.pool.as_ref(), &state.internal_token, &headers).await
+    {
+        return error_response(status, message);
+    }
+    Json(build_vpn_status_payload(&state, true).await).into_response()
 }
 
-async fn get_vpn_agents(State(state): State<Arc<VpnPluginState>>) -> Json<Value> {
-    Json(build_vpn_status_payload(&state, false).await)
+async fn get_vpn_agents(
+    State(state): State<Arc<VpnPluginState>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err((status, message)) =
+        authenticate_admin_request(state.pool.as_ref(), &state.internal_token, &headers).await
+    {
+        return error_response(status, message);
+    }
+    Json(build_vpn_status_payload(&state, false).await).into_response()
+}
+
+async fn require_vpn_agent(
+    state: &VpnPluginState,
+    raw_agent_id: &str,
+) -> Result<(i64, ClientAgentRow), (StatusCode, String)> {
+    let numeric_id = raw_agent_id
+        .trim()
+        .parse::<i64>()
+        .ok()
+        .filter(|value| *value > 0)
+        .ok_or_else(|| {
+            (
+                StatusCode::BAD_REQUEST,
+                format!("agents 中的 Agent 标识不合法：{raw_agent_id}"),
+            )
+        })?;
+    let agent = load_single_client_agent(state, numeric_id)
+        .await
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "Agent 不存在或已吊销。".to_string()))?;
+    if !agent.features.iter().any(|feature| feature == "vpn") {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "该 Agent 未开启 vpn 功能。".to_string(),
+        ));
+    }
+    Ok((numeric_id, agent))
 }
 
 async fn update_agent_vpn(
     State(state): State<Arc<VpnPluginState>>,
+    headers: HeaderMap,
     Path(agent_id): Path<String>,
     Json(payload): Json<Value>,
 ) -> Response {
-    if let Some(pool) = &state.pool {
-        let Ok(numeric_id) = agent_id.trim().parse::<i64>() else {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({ "error": format!("agents 中的 Agent 标识不合法：{agent_id}") })),
-            )
-                .into_response();
-        };
-        let Some(agent_row) = load_single_client_agent(pool, numeric_id).await else {
-            return (
-                StatusCode::NOT_FOUND,
-                Json(json!({ "error": "Agent 不存在或已吊销。" })),
-            )
-                .into_response();
-        };
-        if !agent_row.features.iter().any(|feature| feature == "vpn") {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({ "error": "该 Agent 未开启 vpn 功能。" })),
-            )
-                .into_response();
-        }
-        let Some(payload_map) = payload.as_object() else {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({ "error": "请求体必须是 JSON 对象。" })),
-            )
-                .into_response();
-        };
-
-        let existing_row = sqlx::query(
-            "SELECT config, secrets FROM public.plugin_system_pluginglobalconfig WHERE plugin_id = $1 LIMIT 1",
-        )
-        .bind(PLUGIN_ID)
-        .fetch_optional(pool)
-        .await
-        .ok()
-        .flatten();
-
-        let (mut config_json, mut secrets_json) = match existing_row {
-            Some(record) => (
-                record.try_get::<Value, _>("config").unwrap_or_else(|_| json!({})),
-                record.try_get::<Value, _>("secrets").unwrap_or_else(|_| json!({})),
-            ),
-            None => (
-                json!({
-                    "mihomo_version": "",
-                    "subscriptions": [],
-                    "direct_domains": [],
-                    "health_check_url": DEFAULT_HEALTH_CHECK_URL,
-                    "agents": {}
-                }),
-                json!({}),
-            ),
-        };
-
-        let extracted = extract_global_config(&config_json);
-        let agent_key = numeric_id.to_string();
-        let mut entry = extracted
-            .agents
-            .get(&agent_key)
-            .cloned()
-            .unwrap_or_default();
-
-        if let Some(enabled_val) = payload_map.get("enabled") {
-            let Some(enabled) = enabled_val.as_bool() else {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(json!({ "error": format!("agents[{agent_key}].enabled 必须是布尔值。") })),
-                )
-                    .into_response();
-            };
-            entry.enabled = enabled;
-        }
-        if let Some(node_val) = payload_map.get("selected_node") {
-            let Some(selected_node) = node_val.as_str() else {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(json!({ "error": format!("agents[{agent_key}].selected_node 必须是字符串。") })),
-                )
-                    .into_response();
-            };
-            let cleaned = selected_node.trim();
-            if cleaned.contains('\0') || cleaned.contains('\r') || cleaned.contains('\n') {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(json!({ "error": format!("agents[{agent_key}].selected_node 不能包含控制字符。") })),
-                )
-                    .into_response();
-            }
-            entry.selected_node = cleaned.to_string();
-        }
-        if let Some(inject_val) = payload_map.get("inject_for_tasks") {
-            let Some(inject) = inject_val.as_bool() else {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(json!({ "error": format!("agents[{agent_key}].inject_for_tasks 必须是布尔值。") })),
-                )
-                    .into_response();
-            };
-            entry.inject_for_tasks = inject;
-        }
-
-        if entry.enabled {
-            let mut used_ports: HashSet<u16> = HashSet::new();
-            for stored in extracted.agents.values() {
-                if let Some(port) = stored.proxy_port {
-                    used_ports.insert(port);
-                }
-                if let Some(port) = stored.controller_port {
-                    used_ports.insert(port);
-                }
-            }
-            if entry.proxy_port.is_none() {
-                match allocate_port(&mut used_ports) {
-                    Ok(port) => entry.proxy_port = Some(port),
-                    Err(message) => {
-                        return (StatusCode::BAD_REQUEST, Json(json!({ "error": message })))
-                            .into_response();
-                    }
-                }
-            }
-            if entry.controller_port.is_none() {
-                match allocate_port(&mut used_ports) {
-                    Ok(port) => entry.controller_port = Some(port),
-                    Err(message) => {
-                        return (StatusCode::BAD_REQUEST, Json(json!({ "error": message })))
-                            .into_response();
-                    }
-                }
-            }
-            if let Some(secrets_map) = secrets_json.as_object_mut() {
-                let proxy_key = format!("{AGENT_PROXY_PASSWORD_PREFIX}{agent_key}");
-                if !secrets_map
-                    .get(&proxy_key)
-                    .and_then(Value::as_str)
-                    .is_some_and(|value| !value.is_empty())
-                {
-                    let mut random_bytes = [0u8; 24];
-                    rand::thread_rng().fill_bytes(&mut random_bytes);
-                    let plain = URL_SAFE_NO_PAD.encode(random_bytes);
-                    let encrypted = encrypt_via_host(&state, &plain).await;
-                    secrets_map.insert(proxy_key, Value::String(encrypted));
-                }
-                let controller_key = format!("{AGENT_CONTROLLER_SECRET_PREFIX}{agent_key}");
-                if !secrets_map
-                    .get(&controller_key)
-                    .and_then(Value::as_str)
-                    .is_some_and(|value| !value.is_empty())
-                {
-                    let mut random_bytes = [0u8; 24];
-                    rand::thread_rng().fill_bytes(&mut random_bytes);
-                    let plain = URL_SAFE_NO_PAD.encode(random_bytes);
-                    let encrypted = encrypt_via_host(&state, &plain).await;
-                    secrets_map.insert(controller_key, Value::String(encrypted));
-                }
-            }
-        }
-
-        if let Some(config_map) = config_json.as_object_mut() {
-            let agents_val = config_map
-                .entry("agents".to_string())
-                .or_insert_with(|| json!({}));
-            if let Some(agents_map) = agents_val.as_object_mut() {
-                agents_map.insert(
-                    agent_key.clone(),
-                    json!({
-                        "enabled": entry.enabled,
-                        "selected_node": entry.selected_node,
-                        "inject_for_tasks": entry.inject_for_tasks,
-                        "proxy_port": entry.proxy_port,
-                        "controller_port": entry.controller_port
-                    }),
-                );
-            }
-        }
-
-        if let Err(error) = sqlx::query(
-            "INSERT INTO public.plugin_system_pluginglobalconfig
-             (plugin_id, config, secrets, created_at, updated_at)
-             VALUES ($1, $2, $3, NOW(), NOW())
-             ON CONFLICT (plugin_id) DO UPDATE
-             SET config = EXCLUDED.config,
-                 secrets = EXCLUDED.secrets,
-                 updated_at = NOW()",
-        )
-        .bind(PLUGIN_ID)
-        .bind(&config_json)
-        .bind(&secrets_json)
-        .execute(pool)
-        .await
-        {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "error": format!("保存 VPN Agent 配置失败：{error}") })),
-            )
-                .into_response();
-        }
-
-        let delays = state
-            .agent_delays
-            .get(&numeric_id)
-            .map(|item| item.clone())
-            .unwrap_or_default();
-        let mut serialized = serialize_agent_item(&agent_row, Some(&entry), &delays);
-        if let Some(object) = serialized.as_object_mut() {
-            object.insert("synced".to_string(), json!(agent_row.status == "ONLINE"));
-        }
-        return Json(serialized).into_response();
+    if let Err((status, message)) =
+        authenticate_admin_request(state.pool.as_ref(), &state.internal_token, &headers).await
+    {
+        return error_response(status, message);
     }
+    let (numeric_id, agent_row) = match require_vpn_agent(&state, &agent_id).await {
+        Ok(found) => found,
+        Err((status, message)) => return error_response(status, message),
+    };
+    let Some(payload_map) = payload.as_object() else {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "请求体必须是 JSON 对象。".to_string(),
+        );
+    };
+    let patch = AgentConfigPatch {
+        enabled: payload_map.get("enabled").cloned(),
+        selected_node: payload_map.get("selected_node").cloned(),
+        inject_for_tasks: payload_map.get("inject_for_tasks").cloned(),
+    };
+    let (_, updated_entry) = match update_agent_config(&state, numeric_id, &patch).await {
+        Ok(updated) => updated,
+        Err((status, message)) => return error_response(status, message),
+    };
 
-    let mut config = state
-        .agents
-        .get(&agent_id)
-        .map(|entry| entry.clone())
-        .unwrap_or_else(|| VpnAgentConfig {
-            agent_id: agent_id.clone(),
-            enabled: false,
-            selected_node: String::new(),
-            inject_for_tasks: false,
-            proxy_port: 27890,
-            controller_port: 29090,
-        });
-    if let Some(enabled) = payload.get("enabled").and_then(Value::as_bool) {
-        config.enabled = enabled;
+    let synced = trigger_agent_module_sync(&state, numeric_id).await;
+    let delays = state.get_agent_delays(numeric_id);
+    let mut serialized = serialize_agent_item(&agent_row, Some(&updated_entry), &delays);
+    if let Some(object) = serialized.as_object_mut() {
+        object.insert("synced".to_string(), json!(synced));
     }
-    if let Some(selected_node) = payload.get("selected_node").and_then(Value::as_str) {
-        config.selected_node = selected_node.to_string();
-    }
-    if let Some(inject_for_tasks) = payload.get("inject_for_tasks").and_then(Value::as_bool) {
-        config.inject_for_tasks = inject_for_tasks;
-    }
-    state.agents.insert(agent_id, config.clone());
-    let mut output = serde_json::to_value(config).unwrap();
-    output["synced"] = json!(true);
-    Json(output).into_response()
+    Json(serialized).into_response()
 }
 
 async fn sync_agent_vpn(
     State(state): State<Arc<VpnPluginState>>,
+    headers: HeaderMap,
     Path(agent_id): Path<String>,
 ) -> Response {
-    if let Some(pool) = &state.pool {
-        let Ok(numeric_id) = agent_id.trim().parse::<i64>() else {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({ "error": "agent_id 必须是正整数。" })),
-            )
-                .into_response();
-        };
-        let Some(agent_row) = load_single_client_agent(pool, numeric_id).await else {
-            return (
-                StatusCode::NOT_FOUND,
-                Json(json!({ "error": "Agent 不存在或已吊销。" })),
-            )
-                .into_response();
-        };
-        if !agent_row.features.iter().any(|feature| feature == "vpn") {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({ "error": "该 Agent 未开启 vpn 功能。" })),
-            )
-                .into_response();
-        }
-        if agent_row.status != "ONLINE" {
-            return (
-                StatusCode::CONFLICT,
-                Json(json!({ "error": format!("Agent {} 当前离线，无法下发同步。", agent_row.name) })),
-            )
-                .into_response();
-        }
-        return Json(json!({ "agent_id": numeric_id, "synced": true })).into_response();
+    if let Err((status, message)) =
+        authenticate_admin_request(state.pool.as_ref(), &state.internal_token, &headers).await
+    {
+        return error_response(status, message);
     }
-    Json(json!({ "agent_id": agent_id, "synced": true })).into_response()
+    let (numeric_id, agent_row) = match require_vpn_agent(&state, &agent_id).await {
+        Ok(found) => found,
+        Err((status, message)) => return error_response(status, message),
+    };
+    if agent_row.status != "ONLINE" {
+        return error_response(
+            StatusCode::CONFLICT,
+            format!("Agent {} 当前离线，无法下发同步。", agent_row.name),
+        );
+    }
+    match trigger_agent_module_sync_strict(&state, numeric_id).await {
+        Ok(synced) => Json(json!({ "agent_id": numeric_id, "synced": synced })).into_response(),
+        Err((status, message)) => error_response(status, message),
+    }
 }
 
 async fn test_agent_delays(
     State(state): State<Arc<VpnPluginState>>,
+    headers: HeaderMap,
     Path(agent_id): Path<String>,
+    body: Bytes,
 ) -> Response {
-    if let Some(pool) = &state.pool {
-        let Ok(numeric_id) = agent_id.trim().parse::<i64>() else {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({ "error": "agent_id 必须是正整数。" })),
-            )
-                .into_response();
-        };
-        let Some(agent_row) = load_single_client_agent(pool, numeric_id).await else {
-            return (
-                StatusCode::NOT_FOUND,
-                Json(json!({ "error": "Agent 不存在或已吊销。" })),
-            )
-                .into_response();
-        };
-        if !agent_row.features.iter().any(|feature| feature == "vpn") {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({ "error": "该 Agent 未开启 vpn 功能。" })),
-            )
-                .into_response();
-        }
-        let delays = state
-            .agent_delays
-            .get(&numeric_id)
-            .map(|entry| entry.clone())
-            .unwrap_or_default();
-        return Json(json!({ "agent_id": numeric_id, "delays": delays })).into_response();
+    if let Err((status, message)) =
+        authenticate_admin_request(state.pool.as_ref(), &state.internal_token, &headers).await
+    {
+        return error_response(status, message);
     }
-    Json(json!({ "agent_id": agent_id, "delays": {} })).into_response()
+    let (numeric_id, _) = match require_vpn_agent(&state, &agent_id).await {
+        Ok(found) => found,
+        Err((status, message)) => return error_response(status, message),
+    };
+    let (config, decrypted_secrets) = load_config_and_decrypted_secrets(&state).await;
+    let agent_config = config.agents.get(&numeric_id.to_string());
+    if agent_config.is_none_or(|entry| !entry.enabled) {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "该 Agent 未启用 VPN，无法测速。".to_string(),
+        );
+    }
+
+    let payload: Value = if body.iter().all(u8::is_ascii_whitespace) {
+        json!({})
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(parsed) => parsed,
+            Err(_) => {
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    "请求体必须是合法的 JSON 对象。".to_string(),
+                );
+            }
+        }
+    };
+    let payload_map = payload.as_object().cloned().unwrap_or_default();
+
+    let explicit_nodes = payload_map
+        .get("nodes")
+        .is_some_and(|value| !value.is_null());
+    let node_names: Vec<String> = if explicit_nodes {
+        let Some(raw_nodes) = payload_map.get("nodes").and_then(Value::as_array) else {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "nodes 必须是节点名称列表。".to_string(),
+            );
+        };
+        let mut names = Vec::with_capacity(raw_nodes.len());
+        let mut seen = HashSet::new();
+        for item in raw_nodes {
+            let Some(name_text) = item.as_str().map(str::trim).filter(|value| !value.is_empty())
+            else {
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    "nodes 中的节点名称必须是非空字符串。".to_string(),
+                );
+            };
+            if seen.insert(name_text.to_string()) {
+                names.push(name_text.to_string());
+            }
+        }
+        names
+    } else {
+        let cached_metadata = load_cached_node_metadata(&state).await;
+        if !cached_metadata.is_empty() {
+            cached_metadata.into_iter().map(|item| item.name).collect()
+        } else {
+            let decrypted_urls = extract_decrypted_subscription_urls(&config, &decrypted_secrets);
+            let decrypted_manual = extract_decrypted_manual_proxies(&decrypted_secrets);
+            let nodes = match get_nodes(
+                &state,
+                &config,
+                &decrypted_urls,
+                &decrypted_manual,
+                false,
+            )
+            .await
+            {
+                Ok(loaded) => loaded,
+                Err(error) => {
+                    return error_response(StatusCode::BAD_GATEWAY, sanitize_error(&error));
+                }
+            };
+            nodes
+                .iter()
+                .filter_map(|node| node.get("name").and_then(Value::as_str).map(str::to_string))
+                .collect()
+        }
+    };
+
+    if node_names.is_empty() {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "暂无可测速的节点，请先配置订阅或手填节点并刷新。".to_string(),
+        );
+    }
+
+    let timeout_ms = match payload_map.get("timeout_ms") {
+        None => DEFAULT_DELAY_TEST_TIMEOUT_MS,
+        Some(Value::Bool(_)) => {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "timeout_ms 必须是整数毫秒。".to_string(),
+            );
+        }
+        Some(Value::Number(number)) => match number.as_i64() {
+            Some(parsed) => parsed,
+            None => {
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    "timeout_ms 必须是整数毫秒。".to_string(),
+                );
+            }
+        },
+        Some(_) => {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "timeout_ms 必须是整数毫秒。".to_string(),
+            );
+        }
+    };
+    if !(MIN_DELAY_TEST_TIMEOUT_MS..=MAX_DELAY_TEST_TIMEOUT_MS).contains(&timeout_ms) {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "timeout_ms 必须在 {MIN_DELAY_TEST_TIMEOUT_MS} 到 {MAX_DELAY_TEST_TIMEOUT_MS} 之间。"
+            ),
+        );
+    }
+
+    let estimated_seconds =
+        (node_names.len() as f64 * (timeout_ms as f64 / 1000.0 + 1.0)) as u64 + 5;
+    let action_timeout =
+        estimated_seconds.clamp(MIN_ACTION_TIMEOUT_SECONDS, MAX_ACTION_TIMEOUT_SECONDS);
+
+    let action_result = match invoke_agent_module_action(
+        &state,
+        numeric_id,
+        MIHOMO_MODULE_ID,
+        "test_delays",
+        json!({
+            "nodes": node_names,
+            "test_url": config.health_check_url,
+            "timeout_ms": timeout_ms
+        }),
+        action_timeout,
+    )
+    .await
+    {
+        Ok(result) => result,
+        Err((status, message)) => return error_response(status, message),
+    };
+
+    if action_result.get("ok").and_then(Value::as_bool) == Some(false) {
+        let error_message = action_result
+            .get("error")
+            .and_then(Value::as_str)
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or("节点测速失败。");
+        return error_response(StatusCode::BAD_GATEWAY, sanitize_error(error_message));
+    }
+
+    let raw_delays = action_result
+        .get("result")
+        .and_then(|result| result.get("delays"))
+        .or_else(|| action_result.get("delays"))
+        .and_then(Value::as_object);
+
+    let mut measured = BTreeMap::new();
+    for name in &node_names {
+        let delay = raw_delays.and_then(|map| parse_delay_value(map.get(name)));
+        measured.insert(name.clone(), delay);
+    }
+
+    if explicit_nodes {
+        let mut cached_delays = state.get_agent_delays(numeric_id);
+        for (name, delay) in &measured {
+            cached_delays.insert(name.clone(), *delay);
+        }
+        state.set_agent_delays(numeric_id, cached_delays);
+    } else {
+        state.set_agent_delays(numeric_id, measured.clone());
+    }
+
+    Json(json!({ "agent_id": numeric_id, "delays": measured })).into_response()
 }
 
 #[derive(Deserialize)]
@@ -1468,8 +1160,15 @@ struct NodesQuery {
 
 async fn list_nodes(
     State(state): State<Arc<VpnPluginState>>,
+    headers: HeaderMap,
     Query(query): Query<NodesQuery>,
 ) -> Response {
+    if let Err((status, message)) =
+        authenticate_admin_request(state.pool.as_ref(), &state.internal_token, &headers).await
+    {
+        return error_response(status, message);
+    }
+
     let mut delays: BTreeMap<String, Option<i64>> = BTreeMap::new();
     if let Some(raw_agent_id) = query
         .agent_id
@@ -1479,33 +1178,35 @@ async fn list_nodes(
     {
         match raw_agent_id.parse::<i64>() {
             Ok(parsed_id) if parsed_id > 0 => {
-                if let Some(cached) = state.agent_delays.get(&parsed_id) {
-                    delays = cached.clone();
-                }
+                delays = state.get_agent_delays(parsed_id);
             }
             _ => {
-                return (
+                return error_response(
                     StatusCode::BAD_REQUEST,
-                    Json(json!({ "error": "agent_id 必须是正整数。" })),
-                )
-                    .into_response();
+                    "agent_id 必须是正整数。".to_string(),
+                );
             }
         }
     }
 
-    let mut cached_nodes = state.node_cache.read().await.clone();
-    if cached_nodes.is_empty() && state.pool.is_some() {
-        let (_, loaded) = refresh_nodes_from_config(&state).await;
-        cached_nodes = loaded;
+    let mut cached_metadata = load_cached_node_metadata(&state).await;
+    if cached_metadata.is_empty() {
+        let (config, decrypted_secrets) = load_config_and_decrypted_secrets(&state).await;
+        let decrypted_urls = extract_decrypted_subscription_urls(&config, &decrypted_secrets);
+        let decrypted_manual = extract_decrypted_manual_proxies(&decrypted_secrets);
+        if !decrypted_urls.is_empty() || !decrypted_manual.trim().is_empty() {
+            let _ = get_nodes(&state, &config, &decrypted_urls, &decrypted_manual, false).await;
+            cached_metadata = load_cached_node_metadata(&state).await;
+        }
     }
-    if cached_nodes.is_empty() && !state.nodes.is_empty() {
-        cached_nodes = state.nodes.iter().map(|entry| entry.clone()).collect();
+    if cached_metadata.is_empty() && !state.nodes.is_empty() {
+        cached_metadata = state.nodes.iter().map(|entry| entry.clone()).collect();
     }
 
-    let items: Vec<Value> = cached_nodes
+    let items: Vec<Value> = cached_metadata
         .into_iter()
         .map(|metadata| {
-            let delay_val = delays
+            let delay_value = delays
                 .get(&metadata.name)
                 .and_then(|value| *value)
                 .map(|value| json!(value))
@@ -1515,236 +1216,264 @@ async fn list_nodes(
                 "name": metadata.name,
                 "type": metadata.node_type,
                 "source": metadata.source,
-                "delay_ms": delay_val
+                "delay_ms": delay_value
             })
         })
         .collect();
     Json(json!({ "nodes": items })).into_response()
 }
 
-async fn refresh_subscriptions(State(state): State<Arc<VpnPluginState>>) -> Json<Value> {
-    if state.pool.is_some() {
-        let (config, nodes) = refresh_nodes_from_config(&state).await;
-        let synced_agent_ids: Vec<i64> = config
-            .agents
-            .iter()
-            .filter(|(_, entry)| entry.enabled)
-            .filter_map(|(key, _)| key.parse::<i64>().ok())
-            .collect();
-        return Json(json!({
-            "node_count": nodes.len(),
-            "synced_agent_ids": synced_agent_ids
-        }));
+async fn refresh_subscriptions(
+    State(state): State<Arc<VpnPluginState>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err((status, message)) =
+        authenticate_admin_request(state.pool.as_ref(), &state.internal_token, &headers).await
+    {
+        return error_response(status, message);
     }
+    let Ok(_lock_guard) = state.refresh_lock.try_lock() else {
+        return error_response(
+            StatusCode::CONFLICT,
+            "当前已有订阅刷新任务正在执行，请稍后再试。".to_string(),
+        );
+    };
 
-    let synced_agent_ids: Vec<String> = state
-        .agents
-        .iter()
-        .filter(|entry| entry.enabled)
-        .map(|entry| entry.agent_id.clone())
-        .collect();
+    let (config, decrypted_secrets) = load_config_and_decrypted_secrets(&state).await;
+    let decrypted_urls = extract_decrypted_subscription_urls(&config, &decrypted_secrets);
+    let decrypted_manual = extract_decrypted_manual_proxies(&decrypted_secrets);
+
+    let nodes = match get_nodes(&state, &config, &decrypted_urls, &decrypted_manual, true).await {
+        Ok(loaded) => loaded,
+        Err(error) => {
+            return error_response(StatusCode::BAD_GATEWAY, sanitize_error(&error));
+        }
+    };
+
+    if nodes.is_empty() && config.subscriptions.is_empty() && decrypted_manual.trim().is_empty() {
+        clear_node_metadata(&state).await;
+    }
+    let synced_agent_ids = sync_enabled_agents(&state, &config).await;
+
     Json(json!({
-        "node_count": state.nodes.len(),
+        "node_count": nodes.len(),
         "synced_agent_ids": synced_agent_ids
     }))
+    .into_response()
+}
+
+async fn handle_egress_status(state: &VpnPluginState, payload: &Value) -> Response {
+    let Some(agent_id) = parse_payload_agent_id(payload) else {
+        return Json(evaluate_agent_status(None, None)).into_response();
+    };
+    let (config, _) = load_config_and_decrypted_secrets(state).await;
+    let agent_config = config.agents.get(&agent_id.to_string());
+    let agent_row = load_single_client_agent(state, agent_id).await;
+    Json(evaluate_agent_status(agent_config, agent_row.as_ref())).into_response()
+}
+
+async fn handle_egress_proxy_env(state: &VpnPluginState, payload: &Value) -> Response {
+    let Some(agent_id) = parse_payload_agent_id(payload) else {
+        return Json(json!({})).into_response();
+    };
+    let for_task = payload
+        .get("for_task")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let (config, decrypted_secrets) = load_config_and_decrypted_secrets(state).await;
+    let Some(entry) = config.agents.get(&agent_id.to_string()) else {
+        return Json(json!({})).into_response();
+    };
+    if !entry.enabled || (for_task && !entry.inject_for_tasks) {
+        return Json(json!({})).into_response();
+    }
+    let Some(proxy_port) = entry.proxy_port else {
+        return Json(json!({})).into_response();
+    };
+    let agent_secrets = extract_agent_secrets(agent_id, &decrypted_secrets);
+    if agent_secrets.proxy_password.is_empty() {
+        return Json(json!({})).into_response();
+    }
+    let site_url = load_site_url(state).await;
+    let environment = build_proxy_env_with_auth(
+        proxy_port,
+        "agent",
+        &agent_secrets.proxy_password,
+        &config.direct_domains,
+        site_url.as_deref(),
+    );
+    Json(json!(environment)).into_response()
+}
+
+async fn handle_get_module_catalog(state: &VpnPluginState) -> Response {
+    let (config, _) = load_config_and_decrypted_secrets(state).await;
+    Json(json!([
+        {
+            "id": MIHOMO_MODULE_ID,
+            "name": "mihomo 代理核心",
+            "kind": "service",
+            "source_type": "url",
+            "urls_by_platform": mihomo_urls_by_platform(),
+            "binary_name": "mihomo",
+            "bins": { "mihomo": "mihomo" },
+            "entry": MIHOMO_ENTRY,
+            "default_version": config.mihomo_version
+        }
+    ]))
+    .into_response()
+}
+
+async fn handle_get_module_specs(state: &VpnPluginState, payload: &Value) -> Response {
+    let agent = payload.get("agent").unwrap_or(payload);
+    let has_vpn_feature = agent
+        .get("features")
+        .and_then(Value::as_array)
+        .is_some_and(|features| {
+            features
+                .iter()
+                .any(|feature| feature.as_str() == Some("vpn"))
+        });
+    if !has_vpn_feature {
+        return Json(json!([])).into_response();
+    }
+    let Some(agent_id) = agent
+        .get("id")
+        .or_else(|| agent.get("agent_id"))
+        .or_else(|| agent.get("client_agent_id"))
+        .and_then(|value| {
+            value
+                .as_i64()
+                .or_else(|| value.as_str().and_then(|text| text.trim().parse::<i64>().ok()))
+        })
+        .filter(|value| *value > 0)
+    else {
+        return Json(json!([])).into_response();
+    };
+
+    let (config, decrypted_secrets) = load_config_and_decrypted_secrets(state).await;
+    let agent_id_text = agent_id.to_string();
+    let Some(agent_config) = config.agents.get(&agent_id_text) else {
+        return Json(json!([])).into_response();
+    };
+    if !agent_config.enabled || config.mihomo_version.is_empty() {
+        return Json(json!([])).into_response();
+    }
+    if agent_config.proxy_port.is_none() || agent_config.controller_port.is_none() {
+        return Json(json!([])).into_response();
+    }
+    let agent_secrets = extract_agent_secrets(agent_id, &decrypted_secrets);
+    if agent_secrets.proxy_password.is_empty() || agent_secrets.controller_secret.is_empty() {
+        return Json(json!([])).into_response();
+    }
+
+    let decrypted_urls = extract_decrypted_subscription_urls(&config, &decrypted_secrets);
+    let decrypted_manual = extract_decrypted_manual_proxies(&decrypted_secrets);
+    let nodes = match get_nodes(state, &config, &decrypted_urls, &decrypted_manual, false).await {
+        Ok(loaded) if !loaded.is_empty() => loaded,
+        Ok(_) => return Json(json!([])).into_response(),
+        Err(error) => {
+            warn!("生成 Agent #{agent_id} mihomo 模块配置时拉取节点失败：{}", sanitize_error(&error));
+            return Json(json!([])).into_response();
+        }
+    };
+
+    let (rendered_yaml, metadata) = match render_for_agent(&config, &agent_secrets, &nodes, agent_id)
+    {
+        Ok(rendered) => rendered,
+        Err(error) => {
+            warn!("渲染 Agent #{agent_id} mihomo 配置失败：{error}");
+            return Json(json!([])).into_response();
+        }
+    };
+
+    Json(json!([
+        {
+            "id": MIHOMO_MODULE_ID,
+            "kind": "service",
+            "version": config.mihomo_version,
+            "requires": [],
+            "bins": { "mihomo": "mihomo" },
+            "entry": MIHOMO_ENTRY,
+            "check": [],
+            "config_files": [
+                {
+                    "path": "config.yaml",
+                    "content": rendered_yaml,
+                    "mode": "0600",
+                    "secret": true
+                }
+            ],
+            "health_probe": {
+                "type": "mihomo_controller",
+                "controller_url": format!("http://127.0.0.1:{}", metadata.controller_port),
+                "secret": agent_secrets.controller_secret,
+                "group": PROXY_GROUP_NAME,
+                "test_url": config.health_check_url
+            }
+        }
+    ]))
+    .into_response()
+}
+
+async fn handle_set_module_version(state: &VpnPluginState, payload: &Value) -> Response {
+    let module_id = payload
+        .get("module_id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    if module_id != MIHOMO_MODULE_ID {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            format!("不支持更新模块：{module_id}"),
+        );
+    }
+    let version = payload
+        .get("version")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let updated_config = match update_mihomo_version(state, version).await {
+        Ok(updated) => updated,
+        Err((status, message)) => return error_response(status, message),
+    };
+    sync_enabled_agents(state, &updated_config).await;
+    Json(json!({
+        "module_id": MIHOMO_MODULE_ID,
+        "version": updated_config.mihomo_version
+    }))
+    .into_response()
 }
 
 async fn internal_call_service(
     State(state): State<Arc<VpnPluginState>>,
+    headers: HeaderMap,
     Path(service_name): Path<String>,
     Json(body): Json<Value>,
 ) -> Response {
+    if let Err((status, message)) = verify_internal_token(&headers, &state.internal_token) {
+        return error_response(status, message);
+    }
     let method = body
         .get("method")
         .and_then(Value::as_str)
         .unwrap_or_default();
     let payload = body.get("payload").cloned().unwrap_or_else(|| json!({}));
+
     match (service_name.as_str(), method) {
-        (EGRESS_SERVICE, "status") => {
-            let agent_id = payload
-                .get("agent_id")
-                .and_then(|value| value.as_i64().or_else(|| value.as_str().and_then(|text| text.parse().ok())))
-                .unwrap_or(0);
-            let (config, _) = load_config_and_decrypted_secrets(&state).await;
-            let entry = config.agents.get(&agent_id.to_string()).cloned().unwrap_or_default();
-            if let Some(pool) = &state.pool {
-                if let Some(agent_row) = load_single_client_agent(pool, agent_id).await {
-                    let delays = state
-                        .agent_delays
-                        .get(&agent_id)
-                        .map(|item| item.clone())
-                        .unwrap_or_default();
-                    return Json(serialize_agent_item(&agent_row, Some(&entry), &delays))
-                        .into_response();
-                }
-            }
-            Json(json!({
-                "enabled": entry.enabled,
-                "healthy": false,
-                "node": "",
-                "delay_ms": null,
-                "state": "stopped",
-                "error": "Agent 不存在或已吊销。",
-                "proxy_port": entry.proxy_port
-            }))
-            .into_response()
+        (EGRESS_SERVICE, "status") => handle_egress_status(&state, &payload).await,
+        (EGRESS_SERVICE, "proxy_env") => handle_egress_proxy_env(&state, &payload).await,
+        (MODULE_PROVIDER_SERVICE, "get_module_catalog") => handle_get_module_catalog(&state).await,
+        (MODULE_PROVIDER_SERVICE, "get_module_specs") => {
+            handle_get_module_specs(&state, &payload).await
         }
-        (EGRESS_SERVICE, "proxy_env") => {
-            let agent_id = payload
-                .get("agent_id")
-                .and_then(|value| value.as_i64().or_else(|| value.as_str().and_then(|text| text.parse().ok())))
-                .unwrap_or(0);
-            let for_task = payload
-                .get("for_task")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            let (config, secrets) = load_config_and_decrypted_secrets(&state).await;
-            let Some(entry) = config.agents.get(&agent_id.to_string()) else {
-                return Json(json!({})).into_response();
-            };
-            if !entry.enabled || (for_task && !entry.inject_for_tasks) {
-                return Json(json!({})).into_response();
-            }
-            let Some(proxy_port) = entry.proxy_port else {
-                return Json(json!({})).into_response();
-            };
-            let password_key = format!("{AGENT_PROXY_PASSWORD_PREFIX}{agent_id}");
-            let proxy_password = secrets
-                .get(&password_key)
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .trim();
-            if proxy_password.is_empty() {
-                return Json(json!({})).into_response();
-            }
-            let proxy_url = format!("http://agent:{proxy_password}@127.0.0.1:{proxy_port}");
-            let mut no_proxy = vec![
-                "127.0.0.1".to_string(),
-                "localhost".to_string(),
-                "::1".to_string(),
-                "10.0.0.0/8".to_string(),
-                "172.16.0.0/12".to_string(),
-                "192.168.0.0/16".to_string(),
-            ];
-            for domain in &config.direct_domains {
-                let normalized = domain.trim().trim_start_matches('.').to_ascii_lowercase();
-                if !normalized.is_empty() && !no_proxy.contains(&normalized) {
-                    no_proxy.push(normalized);
-                }
-            }
-            let no_proxy_str = no_proxy.join(",");
-            Json(json!({
-                "HTTP_PROXY": proxy_url,
-                "HTTPS_PROXY": proxy_url,
-                "ALL_PROXY": proxy_url,
-                "http_proxy": proxy_url,
-                "https_proxy": proxy_url,
-                "all_proxy": proxy_url,
-                "NO_PROXY": no_proxy_str,
-                "no_proxy": no_proxy_str
-            }))
-            .into_response()
+        (MODULE_PROVIDER_SERVICE, "set_module_version") => {
+            handle_set_module_version(&state, &payload).await
         }
-        (MODULE_PROVIDER_SERVICE, "get_module_catalog") => {
-            let (config, _) = load_config_and_decrypted_secrets(&state).await;
-            Json(json!([
-                {
-                    "id": MIHOMO_MODULE_ID,
-                    "name": "mihomo 代理核心",
-                    "kind": "service",
-                    "source_type": "url",
-                    "binary_name": "mihomo",
-                    "bins": { "mihomo": "mihomo" },
-                    "entry": ["mihomo", "-d", "{{DATA_DIR}}", "-f", "{{CONFIG_DIR}}/config.yaml"],
-                    "default_version": config.mihomo_version
-                }
-            ]))
-            .into_response()
-        }
-        _ => (
+        _ => error_response(
             StatusCode::NOT_FOUND,
-            Json(json!({ "error": format!("未知 VPN 跨插件服务调用：{service_name}.{method}") })),
-        )
-            .into_response(),
+            format!("未知 VPN 跨插件服务调用：{service_name}.{method}"),
+        ),
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use axum::body::Body;
-    use axum::http::Request;
-    use tower::ServiceExt;
-
-    #[test]
-    fn validates_egress_profile_and_builds_proxy_env() {
-        let valid = VpnEgressProfile {
-            name: "eu-egress".to_string(),
-            protocol: VpnProtocol::WireGuard,
-            endpoint_host: "vpn.example.com".to_string(),
-            endpoint_port: 51820,
-            allowed_cidrs: vec!["10.20.0.0/16".to_string(), "fd00::/64".to_string()],
-            dns_servers: vec!["1.1.1.1".to_string()],
-        };
-        assert!(validate_egress_profile(&valid).is_ok());
-
-        let env = build_proxy_env(27890, &["example.internal".to_string()]);
-        assert_eq!(env["HTTP_PROXY"], "http://127.0.0.1:27890");
-        assert!(env["NO_PROXY"].contains("example.internal"));
-    }
-
-    #[test]
-    fn parses_clash_yaml_and_detects_duplicate_node_warnings() {
-        let yaml = "proxies:\n  - name: \"HK01\"\n    type: trojan\n    server: hk.example.com\n    port: 443\n  - name: \"local\"\n    type: trojan\n    server: 127.0.0.1\n    port: 443\n";
-        let parsed = parse_subscription_payload(yaml);
-        assert_eq!(parsed, vec![("HK01".to_string(), "trojan".to_string())]);
-
-        let agents = vec![
-            json!({ "id": 5, "name": "mac-mini-205", "enabled": true, "selected_node": "JP03" }),
-            json!({ "id": 6, "name": "mac-mini-linchunjie", "enabled": true, "selected_node": "JP03" }),
-        ];
-        let warnings = build_duplicate_node_warnings(&agents);
-        assert_eq!(warnings.len(), 1);
-        assert_eq!(warnings[0]["node"], json!("JP03"));
-        assert_eq!(warnings[0]["agent_ids"], json!([5, 6]));
-    }
-
-    #[tokio::test]
-    async fn updates_agent_vpn_and_returns_status() {
-        let state = Arc::new(VpnPluginState::default());
-        let service = build_service(state);
-
-        let patch_response = service
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("PATCH")
-                    .uri("/api/vpn/agents/agent-1/")
-                    .header("content-type", "application/json")
-                    .body(Body::from(
-                        json!({ "enabled": true, "selected_node": "sg-01", "inject_for_tasks": true })
-                            .to_string(),
-                    ))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(patch_response.status(), StatusCode::OK);
-
-        let status_response = service
-            .oneshot(
-                Request::builder()
-                    .method("GET")
-                    .uri("/api/vpn/status/")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        let bytes = axum::body::to_bytes(status_response.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        let status: Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(status["agents"][0]["selected_node"], json!("sg-01"));
-    }
-}
+mod tests;
