@@ -1,7 +1,7 @@
 {
   "id": "vpn",
   "name": "VPN 出口",
-  "version": "0.4.1",
+  "version": "0.4.2",
   "description": "为 TaskNexus Agent 提供本机 VPN 出口",
   "author": "TaskNexus",
   "homepage": "https://github.com/TaskNexus/tasknexus-plugin-vpn",
@@ -18,12 +18,21 @@
     "entry": "tasknexus_vpn.plugin:VpnPlugin",
     "app_label": "tasknexus_vpn",
     "python_path": "backend",
-    "requirements": "backend/requirements.txt"
+    "requirements": "backend/requirements.txt",
+    "binary": "bin/tasknexus-plugin-vpn-worker"
   },
   "frontend": {
     "entry": "frontend/dist/index.js",
     "styles": [
       "frontend/dist/style.css"
     ]
-  }
+  },
+  "runtime": "http_worker",
+  "services": [
+    "vpn.egress",
+    "agent.module_provider.vpn"
+  ],
+  "api_mounts": [
+    "/api/vpn"
+  ]
 }
